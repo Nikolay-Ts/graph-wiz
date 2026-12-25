@@ -1029,6 +1029,8 @@ impl GraphApp {
                         self.zoom_around_point(rect, rect.center(), 1.2);
                     } else if key_zoom_out {
                         self.zoom_around_point(rect, rect.center(), 1.0 / 1.2);
+                    } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        self.selected_node = None;
                     }
                 }
 
@@ -1113,8 +1115,37 @@ impl GraphApp {
                     self.selected_node = self.hovered_node;
                 }
 
-                // Determine active focus/spotlight set (hovered node neighbors, search matches, or clicked cluster)
-                let focus_node = self.hovered_node;
+                // Compute 2-hop ego network when a node is clicked/selected (Hop 0 + Hop 1 + Hop 2)
+                let sel_node = self.selected_node;
+                let mut sel_hop1: HashSet<usize> = HashSet::new();
+                let mut sel_hop2: HashSet<usize> = HashSet::new();
+                if let Some(snid) = sel_node {
+                    for edge in &self.graph.edges {
+                        if edge.source == snid {
+                            sel_hop1.insert(edge.target);
+                        } else if edge.target == snid {
+                            sel_hop1.insert(edge.source);
+                        }
+                    }
+                    for edge in &self.graph.edges {
+                        if sel_hop1.contains(&edge.source)
+                            && edge.target != snid
+                            && !sel_hop1.contains(&edge.target)
+                        {
+                            sel_hop2.insert(edge.target);
+                        }
+                        if sel_hop1.contains(&edge.target)
+                            && edge.source != snid
+                            && !sel_hop1.contains(&edge.source)
+                        {
+                            sel_hop2.insert(edge.source);
+                        }
+                    }
+                }
+                let has_selected_focus = sel_node.is_some();
+
+                // Hover 1-hop spotlight (only when no node is actively click-focused)
+                let focus_node = if has_selected_focus { None } else { self.hovered_node };
                 let mut spotlight_nodes: HashSet<usize> = HashSet::new();
                 if let Some(fnid) = focus_node {
                     spotlight_nodes.insert(fnid);
@@ -1272,10 +1303,20 @@ impl GraphApp {
                         self.color_mode,
                     );
 
+                    let is_sel_hop1_edge = sel_node
+                        .map(|snid| edge.source == snid || edge.target == snid)
+                        .unwrap_or(false);
+                    let is_sel_hop2_edge = has_selected_focus
+                        && !is_sel_hop1_edge
+                        && ((sel_hop1.contains(&edge.source)
+                            && (sel_hop1.contains(&edge.target) || sel_hop2.contains(&edge.target)))
+                            || (sel_hop1.contains(&edge.target)
+                                && (sel_hop1.contains(&edge.source) || sel_hop2.contains(&edge.source))));
                     let is_hot = focus_node
                         .map(|fnid| edge.source == fnid || edge.target == fnid)
                         .unwrap_or(false);
-                    let is_researcher_direct_edge = researcher_filter_active
+                    let is_researcher_direct_edge = !has_selected_focus
+                        && researcher_filter_active
                         && (researcher_matches.contains(&edge.source)
                             || researcher_matches.contains(&edge.target));
                     let in_highlighted_cluster = self
@@ -1283,7 +1324,15 @@ impl GraphApp {
                         .map(|cid| src.cluster_id == cid && dst.cluster_id == cid)
                         .unwrap_or(false);
 
-                    let alpha = if is_hot || is_researcher_direct_edge {
+                    let alpha = if has_selected_focus {
+                        if is_sel_hop1_edge {
+                            235u8
+                        } else if is_sel_hop2_edge {
+                            135u8
+                        } else {
+                            14u8
+                        }
+                    } else if is_hot || is_researcher_direct_edge {
                         225u8
                     } else if focus_node.is_some() || researcher_filter_active {
                         20u8
@@ -1298,7 +1347,7 @@ impl GraphApp {
                     let width = ((1.0 + (edge.weight - 1.0).max(0.0) * 0.35 + if edge.bidirectional { 0.5 } else { 0.0 })
                         * self.cam_zoom.clamp(0.7, 1.5))
                         .min(3.5)
-                        * if is_hot || is_researcher_direct_edge { 1.45 } else { 1.0 };
+                        * if is_sel_hop1_edge || is_hot || is_researcher_direct_edge { 1.45 } else { 1.0 };
 
                     let col = Color32::from_rgba_unmultiplied(r, g, b, alpha);
                     if matches!(edge.kind, EdgeKind::ImageEmbed | EdgeKind::ExternalUrl) {
@@ -1341,38 +1390,64 @@ impl GraphApp {
 
                     let is_hovered = self.hovered_node == Some(i);
                     let is_selected = self.selected_node == Some(i);
+                    let is_hop1 = has_selected_focus && sel_hop1.contains(&i);
+                    let is_hop2 = has_selected_focus && sel_hop2.contains(&i);
                     let is_search_hit = search_matches.contains(&i);
                     let is_researcher_hit = researcher_matches.contains(&i);
                     let is_researcher_direct = researcher_direct_set.contains(&i);
 
-                    let dimmed = if focus_node.is_some() {
-                        !spotlight_nodes.contains(&i)
+                    let (dimmed, alpha) = if has_selected_focus {
+                        if is_selected || is_hop1 {
+                            (false, 255u8)
+                        } else if is_hop2 {
+                            (false, 200u8)
+                        } else {
+                            (true, 32u8)
+                        }
+                    } else if focus_node.is_some() {
+                        let d = !spotlight_nodes.contains(&i);
+                        (d, if d { 42u8 } else { 255u8 })
                     } else if researcher_filter_active {
-                        if self.researcher_direct_only {
+                        let d = if self.researcher_direct_only {
                             !is_researcher_direct
                         } else {
                             !is_researcher_hit
-                        }
+                        };
+                        (d, if d { 42u8 } else { 255u8 })
                     } else if let Some(cid) = self.highlighted_cluster {
-                        node.cluster_id != cid
+                        let d = node.cluster_id != cid;
+                        (d, if d { 42u8 } else { 255u8 })
                     } else if !query.is_empty() {
-                        !is_search_hit
+                        let d = !is_search_hit;
+                        (d, if d { 42u8 } else { 255u8 })
                     } else {
-                        false
+                        (false, 255u8)
                     };
 
-                    let alpha = if dimmed { 42u8 } else { 255u8 };
                     let fill = Color32::from_rgba_unmultiplied(r, g, b, alpha);
 
-                    // Highlight glow ring for hubs, hovered, selected, search hits, or researcher focus
-                    if is_hovered || is_selected || is_search_hit || is_researcher_hit {
+                    // Highlight glow ring for selected, hop-1, hubs, hovered, search hits, or researcher focus
+                    if is_selected {
+                        painter.circle_stroke(center, rad + 5.5, Stroke::new(2.2_f32, Color32::WHITE));
+                        painter.circle_stroke(
+                            center,
+                            rad + 9.5,
+                            Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(r, g, b, 120)),
+                        );
+                    } else if is_hovered || is_search_hit || is_researcher_hit {
                         let ring_col = if is_search_hit || is_researcher_hit {
                             Color32::from_rgb(255, 212, 82)
                         } else {
                             Color32::from_rgba_unmultiplied(255, 255, 255, 220)
                         };
                         painter.circle_stroke(center, rad + 4.5, Stroke::new(2.0_f32, ring_col));
-                    } else if !dimmed && node.in_degree >= 2 && node.in_degree * 2 >= self.graph.max_in_degree {
+                    } else if is_hop1 {
+                        painter.circle_stroke(
+                            center,
+                            rad + 3.2,
+                            Stroke::new(1.4_f32, Color32::from_rgba_unmultiplied(r, g, b, 165)),
+                        );
+                    } else if !dimmed && !has_selected_focus && node.in_degree >= 2 && node.in_degree * 2 >= self.graph.max_in_degree {
                         painter.circle_stroke(
                             center,
                             rad + 3.0,
@@ -1416,18 +1491,21 @@ impl GraphApp {
                         }
                     }
 
-                    // Layer 4: Node Labels
-                    let force_label = is_hovered
-                        || is_selected
-                        || is_search_hit
-                        || is_researcher_hit
-                        || (researcher_filter_active && is_researcher_direct)
-                        || (focus_node.is_some() && spotlight_nodes.contains(&i));
-                    let show_this_label = force_label
-                        || (self.show_labels
-                            && !dimmed
-                            && (self.cam_zoom >= 0.45
-                                || node.in_degree * 2 >= self.graph.max_in_degree));
+                    // Layer 4: Node Labels (when a node is click-focused, show ONLY focused + 1-hop + 2-hop labels)
+                    let show_this_label = if has_selected_focus {
+                        is_selected || is_hop1 || is_hop2 || is_hovered
+                    } else {
+                        let force_label = is_hovered
+                            || is_search_hit
+                            || is_researcher_hit
+                            || (researcher_filter_active && is_researcher_direct)
+                            || (focus_node.is_some() && spotlight_nodes.contains(&i));
+                        force_label
+                            || (self.show_labels
+                                && !dimmed
+                                && (self.cam_zoom >= 0.45
+                                    || node.in_degree * 2 >= self.graph.max_in_degree))
+                    };
 
                     if show_this_label {
                         let font_size = if is_hovered || is_selected {

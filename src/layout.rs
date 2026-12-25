@@ -47,7 +47,7 @@ impl ForceLayout {
             positions,
             velocities,
             pinned,
-            energy: 1.0,
+            energy: if n == 0 { 0.0 } else { 1.0 },
             steps_run: 0,
         }
     }
@@ -114,7 +114,7 @@ impl ForceLayout {
         self.positions = new_positions;
         self.velocities = vec![[0.0f32; 2]; n];
         self.pinned = vec![false; n];
-        self.energy = 1.0;
+        self.energy = if n == 0 { 0.0 } else { 1.0 };
     }
 
     pub fn reheat(&mut self) {
@@ -225,6 +225,7 @@ impl ForceLayout {
     pub fn step(&mut self, graph: &KnowledgeGraph, params: &LayoutParams, dt: f32) {
         let n = graph.nodes.len();
         if n == 0 {
+            self.energy = 0.0;
             return;
         }
         if self.positions.len() != n {
@@ -234,7 +235,7 @@ impl ForceLayout {
         let spread = params.spread.clamp(0.15, 6.0);
         let cs = params.cluster_strength.clamp(0.0, 3.0);
         let loose = params.looseness.clamp(0.3, 3.5);
-        let dt = dt.clamp(0.1, 1.0);
+        let dt = if dt.is_finite() { dt.clamp(0.1, 1.0) } else { 0.5 };
 
         let mut forces = vec![[0.0f32; 2]; n];
 

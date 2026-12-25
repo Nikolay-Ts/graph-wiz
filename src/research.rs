@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use regex::Regex;
 #[cfg(feature = "cli")]
 use std::collections::BTreeSet;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 #[cfg(feature = "cli")]
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -215,6 +215,7 @@ pub fn parse_research_markdown_content(
     let (frontmatter, body) = split_frontmatter(content);
     let mut paper_title: Option<String> = None;
     let mut paper_year: Option<String> = None;
+    let mut paper_url: Option<String> = None;
     let mut self_ids: HashSet<String> = HashSet::new();
 
     if let Some(fm) = frontmatter {
@@ -222,12 +223,17 @@ pub fn parse_research_markdown_content(
             fm,
             &mut paper_title,
             &mut paper_year,
+            &mut paper_url,
             &mut note.aliases,
             &mut note.authors,
             &mut note.tags,
             &mut note.links,
             &mut self_ids,
         );
+    }
+
+    if note.url.is_none() {
+        note.url = paper_url;
     }
 
     if let Some(title) = paper_title {
@@ -258,9 +264,9 @@ pub fn parse_research_markdown_content(
     // Extract DOI and arXiv citations from body (excluding paper's own self DOI/arXiv)
     extract_doi_and_arxiv_links(body, &self_ids, &mut note.links);
 
-    // Parse References / Bibliography section if present
-    if let Some(refs_section) = extract_references_section(body) {
-        parse_references_block(refs_section, &self_ids, &mut note.links);
+    // Parse References / Bibliography section(s) if present
+    for refs_section in extract_references_sections(body) {
+        parse_references_block(&refs_section, &self_ids, &mut note.links);
     }
 
     // Drop raw ExternalUrl links that are DOI/arXiv URLs (already promoted to canonical Citation nodes)
@@ -360,17 +366,25 @@ fn parse_research_pdf_text_with_meta(
     }
     let paper_year = extract_first_year(&first_chunk).or_else(|| extract_first_year(stem));
 
-    if let Some(arxiv_id) = find_first_arxiv_id(stem).or_else(|| find_first_arxiv_id(&first_chunk)) {
-        let key = format!("arxiv:{arxiv_id}");
-        aliases.push(key.clone());
-        aliases.push(format!("https://arxiv.org/abs/{arxiv_id}"));
-        self_ids.insert(key);
-    }
+    let mut paper_url: Option<String> = None;
+
     if let Some(doi) = find_first_doi(&first_chunk) {
         let key = format!("doi:{doi}");
+        let url = format!("https://doi.org/{doi}");
         aliases.push(key.clone());
-        aliases.push(format!("https://doi.org/{doi}"));
+        aliases.push(url.clone());
         self_ids.insert(key);
+        paper_url = Some(url);
+    }
+    if let Some(arxiv_id) = find_first_arxiv_id(stem).or_else(|| find_first_arxiv_id(&first_chunk)) {
+        let key = format!("arxiv:{arxiv_id}");
+        let url = format!("https://arxiv.org/abs/{arxiv_id}");
+        aliases.push(key.clone());
+        aliases.push(url.clone());
+        self_ids.insert(key);
+        if paper_url.is_none() {
+            paper_url = Some(url);
+        }
     }
     if let Some(slug) = normalized_title_slug(&title) {
         aliases.push(format!("ref:title:{slug}"));
@@ -386,8 +400,11 @@ fn parse_research_pdf_text_with_meta(
     }
     extract_keywords_lines(&first_chunk, &mut tags);
 
-    if let Some(refs_section) = extract_references_section(text) {
-        parse_references_block(refs_section, &self_ids, &mut links);
+    let ref_sections = extract_references_sections(text);
+    if !ref_sections.is_empty() {
+        for refs_section in ref_sections {
+            parse_references_block(&refs_section, &self_ids, &mut links);
+        }
     } else {
         let rest: String = text.chars().skip(1500).collect();
         extract_doi_and_arxiv_links(&rest, &self_ids, &mut links);
@@ -413,7 +430,7 @@ fn parse_research_pdf_text_with_meta(
         authors,
         tags,
         links,
-        url: None,
+        url: paper_url,
     }
 }
 
@@ -482,6 +499,10 @@ pub fn parse_bibtex_content(content: &str, path: &Path, rel_path: &str) -> Vec<P
             }
         }
 
+        let mut explicit_url: Option<String> = None;
+        let mut doi_url: Option<String> = None;
+        let mut arxiv_url: Option<String> = None;
+
         for (k, v) in &fields {
             let cleaned = clean_bib_value(v);
             if cleaned.is_empty() {
@@ -491,19 +512,30 @@ pub fn parse_bibtex_content(content: &str, path: &Path, rel_path: &str) -> Vec<P
                 "author" | "authors" => {
                     parse_author_string(&cleaned, &mut authors);
                 }
+                "url" | "link" => {
+                    let lower = cleaned.to_ascii_lowercase();
+                    if lower.starts_with("http://") || lower.starts_with("https://") {
+                        explicit_url = Some(cleaned);
+                    }
+                }
                 "doi" => {
                     if let Some(doi) = normalize_doi(&cleaned) {
                         let key = format!("doi:{doi}");
+                        let url = format!("https://doi.org/{doi}");
                         aliases.push(key.clone());
-                        aliases.push(format!("https://doi.org/{doi}"));
+                        aliases.push(url.clone());
                         self_ids.insert(key);
+                        doi_url = Some(url);
                     }
                 }
                 "eprint" | "arxiv" => {
                     if let Some(id) = find_first_arxiv_id(&cleaned) {
                         let key = format!("arxiv:{id}");
+                        let url = format!("https://arxiv.org/abs/{id}");
                         aliases.push(key.clone());
+                        aliases.push(url.clone());
                         self_ids.insert(key);
+                        arxiv_url = Some(url);
                     }
                 }
                 "keywords" | "tags" | "topics" => {
@@ -557,17 +589,19 @@ pub fn parse_bibtex_content(content: &str, path: &Path, rel_path: &str) -> Vec<P
             authors,
             tags,
             links,
-            url: None,
+            url: explicit_url.or(doi_url).or(arxiv_url),
         });
     }
 
     notes
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_academic_frontmatter(
     fm: &str,
     paper_title: &mut Option<String>,
     paper_year: &mut Option<String>,
+    paper_url: &mut Option<String>,
     aliases: &mut Vec<String>,
     authors: &mut Vec<String>,
     tags: &mut Vec<String>,
@@ -583,6 +617,9 @@ fn parse_academic_frontmatter(
     }
 
     let mut active = ListField::None;
+    let mut explicit_url: Option<String> = None;
+    let mut doi_url: Option<String> = None;
+    let mut arxiv_url: Option<String> = None;
 
     for line in fm.lines() {
         let trimmed = line.trim();
@@ -625,6 +662,12 @@ fn parse_academic_frontmatter(
                             *paper_title = Some(val.to_string());
                         }
                     }
+                    "url" | "link" => {
+                        let lower = val.to_ascii_lowercase();
+                        if lower.starts_with("http://") || lower.starts_with("https://") {
+                            explicit_url = Some(val.to_string());
+                        }
+                    }
                     "author" | "authors" | "researcher" | "researchers" => {
                         if val.is_empty() {
                             active = ListField::Authors;
@@ -650,17 +693,21 @@ fn parse_academic_frontmatter(
                     "doi" => {
                         if let Some(doi) = normalize_doi(val) {
                             let k = format!("doi:{doi}");
+                            let u = format!("https://doi.org/{doi}");
                             aliases.push(k.clone());
-                            aliases.push(format!("https://doi.org/{doi}"));
+                            aliases.push(u.clone());
                             self_ids.insert(k);
+                            doi_url = Some(u);
                         }
                     }
                     "arxiv" | "eprint" | "arxiv_id" => {
                         if let Some(id) = find_first_arxiv_id(val) {
                             let k = format!("arxiv:{id}");
+                            let u = format!("https://arxiv.org/abs/{id}");
                             aliases.push(k.clone());
-                            aliases.push(format!("https://arxiv.org/abs/{id}"));
+                            aliases.push(u.clone());
                             self_ids.insert(k);
+                            arxiv_url = Some(u);
                         }
                     }
                     "venue" | "journal" | "conference" | "booktitle" | "published_in" => {
@@ -693,6 +740,10 @@ fn parse_academic_frontmatter(
                 }
             }
         }
+    }
+
+    if paper_url.is_none() {
+        *paper_url = explicit_url.or(doi_url).or(arxiv_url);
     }
 }
 
@@ -770,36 +821,103 @@ fn is_plausible_title(t: &str) -> bool {
     true
 }
 
-fn parse_author_string(raw: &str, out: &mut Vec<String>) {
-    let normalized = raw.replace(" and ", ", ").replace(" & ", ", ");
-    for part in normalized.split([';', ',']) {
-        let p = trim_quotes(part).trim();
-        if p.len() >= 3
-            && p.len() <= 60
-            && p.chars().any(|c| c.is_alphabetic())
-            && !p.contains('@')
-            && !p.to_ascii_lowercase().contains("university")
-            && !p.to_ascii_lowercase().contains("institute")
-        {
-            out.push(p.to_string());
+fn push_clean_author(raw: &str, out: &mut Vec<String>) {
+    let p = trim_quotes(raw).trim();
+    if p.is_empty() {
+        return;
+    }
+    // Normalize single "Last, First" (BibTeX/YAML author form) -> "First Last"
+    let normalized = if let Some((last, first)) = p.split_once(',') {
+        let last = last.trim();
+        let first = first.trim();
+        if !last.is_empty() && !first.is_empty() && !first.contains(',') {
+            format!("{first} {last}")
+        } else {
+            p.to_string()
         }
+    } else {
+        p.to_string()
+    };
+    let clean = normalized
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let lower = clean.to_lowercase();
+    if clean.chars().count() >= 3
+        && clean.chars().count() <= 60
+        && clean.chars().any(|c| c.is_alphabetic())
+        && !clean.contains('@')
+        && !lower.contains("university")
+        && !lower.contains("institute")
+    {
+        out.push(clean);
+    }
+}
+
+fn parse_author_string(raw: &str, out: &mut Vec<String>) {
+    let trimmed = trim_quotes(raw).trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    // Standard BibTeX / semicolon / ampersand delimiter mode: split on " and " / ";" / " & "
+    // BEFORE looking at commas so "Last, First and Last2, First2" stays intact!
+    let has_explicit_delim = trimmed.contains(';')
+        || trimmed.contains(" and ")
+        || trimmed.contains(" AND ")
+        || trimmed.contains(" & ");
+    if has_explicit_delim {
+        let unified = trimmed
+            .replace(" AND ", ";")
+            .replace(" and ", ";")
+            .replace(" & ", ";");
+        for part in unified.split(';') {
+            push_clean_author(part, out);
+        }
+        return;
+    }
+
+    // No " and " / ";" / " & ": distinguish single "Last, First" from "First Last, First2 Last2"
+    let comma_parts: Vec<&str> = trimmed
+        .split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if comma_parts.len() == 2 {
+        let left_words = comma_parts[0].split_whitespace().count();
+        let right_words = comma_parts[1].split_whitespace().count();
+        // Single "Last, First [Middle]" has 1 surname token (or "de la Last") on the left
+        // and 1-2 given-name tokens on the right; whereas "Ashish Vaswani, Noam Shazeer" has 2+ words on left.
+        let left_has_particle = comma_parts[0]
+            .split_whitespace()
+            .next()
+            .map(|w| matches!(w.to_ascii_lowercase().as_str(), "de" | "del" | "da" | "di" | "la" | "le" | "van" | "von" | "st."))
+            .unwrap_or(false);
+        if (left_words == 1 || (left_words <= 3 && left_has_particle)) && right_words <= 2 {
+            push_clean_author(trimmed, out);
+            return;
+        }
+    }
+
+    for part in comma_parts {
+        push_clean_author(part, out);
     }
 }
 
 fn infer_pdf_authors_from_text(first_page: &str, title: &str, out: &mut Vec<String>) {
-    let title_lower = title.to_ascii_lowercase();
-    let mut past_title = false;
+    let title_lower = title.to_lowercase();
+    let title_prefix: String = title_lower.chars().take(20).collect();
+    let mut past_title = title_prefix.is_empty();
     for line in first_page.lines().take(28) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let lower = trimmed.to_ascii_lowercase();
+        let lower = trimmed.to_lowercase();
         if lower.starts_with("abstract") || lower.starts_with("1. introduction") || lower == "introduction" {
             break;
         }
         if !past_title {
-            if lower.contains(&title_lower[..title_lower.len().min(20)]) {
+            if lower.contains(&title_prefix) {
                 past_title = true;
             }
             continue;
@@ -811,7 +929,7 @@ fn infer_pdf_authors_from_text(first_page: &str, title: &str, out: &mut Vec<Stri
             || lower.contains("laboratory")
             || lower.contains("http")
             || lower.contains("proceedings")
-            || trimmed.len() > 110
+            || trimmed.chars().count() > 110
         {
             continue;
         }
@@ -921,46 +1039,973 @@ fn extract_doi_and_arxiv_links(text: &str, self_ids: &HashSet<String>, links: &m
     }
 }
 
-fn extract_references_section(text: &str) -> Option<&str> {
+/// Normalizes form-feeds (`\x0c`) and CRLF so `pdftotext` page breaks never break
+/// heading detection, and locates all genuine References / Bibliography sections
+/// (filtering out Table of Contents matches and table column headers, with an
+/// APS/RevTeX no-heading `[1] ... [2] ... [3]` fallback).
+fn extract_references_sections(text: &str) -> Vec<String> {
+    let normalized = text.replace("\r\n", "\n").replace('\x0c', "\n\n");
     let re = references_heading_regex();
-    // Pick the LAST occurrence of "References" / "Bibliography" (avoids matching a Table of Contents entry)
-    let last_match = re.find_iter(text).last()?;
-    Some(&text[last_match.end()..])
+    let mut candidates: Vec<(usize, usize, i32)> = Vec::new();
+
+    for m in re.find_iter(&normalized) {
+        let heading = m.as_str().trim();
+        let win_end = floor_char_boundary(&normalized, (m.end() + 3200).min(normalized.len()));
+        let window = &normalized[m.end()..win_end];
+        let score = score_references_window(window);
+        // Reject bare all-lowercase "references" unless the following text is unmistakably a bibliography
+        let is_all_lower = heading == heading.to_lowercase() && heading.chars().any(|c| c.is_alphabetic());
+        if is_all_lower && score < 40 {
+            continue;
+        }
+        if score >= 14 {
+            candidates.push((m.start(), m.end(), score));
+        }
+    }
+
+    // Fallback for short Markdown notes or clean test snippets whose References section has only 1-2 items
+    if candidates.is_empty() {
+        if let Some(m) = re.find_iter(&normalized).last() {
+            let win_end = floor_char_boundary(&normalized, (m.end() + 1500).min(normalized.len()));
+            let window = &normalized[m.end()..win_end];
+            if !is_toc_or_table_window(window) && window.trim().len() >= 12 {
+                candidates.push((m.start(), m.end(), 10));
+            }
+        }
+    }
+
+    // Fallback for APS / Physical Review (RevTeX) papers that omit a "References" heading entirely
+    // and jump straight from a horizontal rule to "[1] Author, Title, Phys. Rev. ..."
+    if candidates.is_empty() {
+        let start_search = floor_char_boundary(&normalized, normalized.len() / 6);
+        let tail = &normalized[start_search..];
+        let br1 = bracket_one_start_regex();
+        for m in br1.find_iter(tail) {
+            let abs_pos = start_search + m.start();
+            let win_end = floor_char_boundary(&normalized, (abs_pos + 3500).min(normalized.len()));
+            let win = &normalized[abs_pos..win_end];
+            if bracket_two_start_regex().is_match(win) && bracket_three_start_regex().is_match(win) {
+                candidates.push((abs_pos, abs_pos, 100));
+                break;
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    // If multiple candidates exist, drop early low-scoring false matches (e.g., TOC/survey tables)
+    if candidates.len() > 1 {
+        let min_pos = normalized.len() / 4;
+        let filtered: Vec<_> = candidates
+            .iter()
+            .copied()
+            .filter(|&(start, _, score)| start >= min_pos || score >= 50)
+            .collect();
+        if !filtered.is_empty() {
+            candidates = filtered;
+        }
+    }
+
+    let mut sections = Vec::with_capacity(candidates.len());
+    for (idx, &(_, end, _)) in candidates.iter().enumerate() {
+        let next_start = candidates
+            .get(idx + 1)
+            .map(|&(s, _, _)| s)
+            .unwrap_or(normalized.len());
+        if end < next_start {
+            sections.push(normalized[end..next_start].to_string());
+        }
+    }
+    sections
+}
+
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn is_toc_or_table_window(window: &str) -> bool {
+    let lines: Vec<&str> = window
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(20)
+        .collect();
+    if lines.is_empty() {
+        return true;
+    }
+    // Detached number columns (MDPI "1.\n2.\n3." or LIPIcs "1\n2\n3") are real bibliographies!
+    let leading_seq_nums = lines
+        .iter()
+        .take(6)
+        .filter(|l| is_standalone_index_line(l))
+        .count();
+    if leading_seq_nums >= 3 {
+        return false;
+    }
+    // Table of Contents signature right after "References"
+    if lines.iter().take(5).any(|l| {
+        let low = l.to_ascii_lowercase();
+        low == "supplemental material"
+            || low == "supplementary material"
+            || low.starts_with("a. outline of")
+            || low.starts_with("table of contents")
+    }) {
+        return true;
+    }
+    // Survey comparison table header signature
+    if lines.iter().take(8).any(|&l| {
+        l.contains("Ours (Theorem") || l.contains("Iterationsa") || l == "Ratea" || l == "Assumption"
+    }) {
+        return true;
+    }
+    let long_lines = lines.iter().filter(|l| l.chars().count() >= 45).count();
+    let years = year_regex().find_iter(window).count();
+    let has_markers = bracket_one_start_regex().is_match(window)
+        || dot_one_start_regex().is_match(window)
+        || lines.iter().take(6).any(|l| l.starts_with("- ") || l.starts_with("* "));
+    if !has_markers && long_lines <= 1 && years <= 1 {
+        return true;
+    }
+    false
+}
+
+fn score_references_window(window: &str) -> i32 {
+    if is_toc_or_table_window(window) {
+        return 0;
+    }
+    let mut score = 0i32;
+    let years = year_regex().find_iter(window).count();
+    score += (years.min(30) as i32) * 2;
+
+    if bracket_one_start_regex().is_match(window) {
+        score += 35;
+    }
+    if bracket_two_start_regex().is_match(window) {
+        score += 20;
+    }
+    if dot_one_start_regex().is_match(window) && dot_two_start_regex().is_match(window) {
+        score += 35;
+    }
+    if detached_seq_start_regex().is_match(window) {
+        score += 35;
+    }
+    let alpha_hits = window
+        .lines()
+        .take(40)
+        .filter(|l| is_alpha_bracket_start(l.trim()))
+        .count();
+    if alpha_hits >= 3 {
+        score += 35;
+    }
+    let bullet_hits = window
+        .lines()
+        .take(20)
+        .filter(|l| {
+            let t = l.trim();
+            t.starts_with("- ") || t.starts_with("* ") || t.starts_with("• ")
+        })
+        .count();
+    if bullet_hits >= 2 {
+        score += 25;
+    }
+    let bib_tokens = bib_keyword_regex().find_iter(window).count();
+    score += (bib_tokens.min(25) as i32) * 3;
+    score
+}
+
+fn is_standalone_index_line(s: &str) -> bool {
+    let trimmed = s.trim().trim_end_matches('.');
+    !trimmed.is_empty() && trimmed.len() <= 3 && trimmed.chars().all(|c| c.is_ascii_digit())
+}
+
+fn is_standalone_page_number(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty() && t.len() <= 6 && t.chars().all(|c| c.is_ascii_digit())
+}
+
+fn is_running_footer_or_header(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    if lower == "usenix association"
+        || lower == "frontiersin.org"
+        || lower.starts_with("page ") && lower.contains(" of ")
+        || lower.starts_with("volume ") && lower.len() <= 24
+        || lower.starts_with("connotas.")
+        || lower.starts_with("núm. ")
+        || lower.starts_with("issn ")
+        || lower.starts_with("© ")
+        || lower.contains("usenix symposium on ")
+        || lower.contains("creative commons attribution")
+        || lower.starts_with("plos one |")
+        || lower.starts_with("plos computational biology |")
+    {
+        return true;
+    }
+    false
+}
+
+fn is_alpha_bracket_start(trimmed: &str) -> bool {
+    let Some(cap) = alpha_bracket_start_regex().captures(trimmed) else {
+        return false;
+    };
+    let Some(inner) = cap.get(1) else {
+        return false;
+    };
+    let low = inner.as_str().trim().to_ascii_lowercase();
+    !matches!(
+        low.as_str(),
+        "online"
+            | "crossref"
+            | "pubmed"
+            | "google scholar"
+            | "n.d."
+            | "pdf"
+            | "mask"
+            | "cls"
+            | "sep"
+            | "pad"
+            | "unk"
+            | "url"
+            | "code"
+            | "data"
+            | "note"
+            | "sic"
+    )
+}
+
+fn parse_numeric_bracket(trimmed: &str) -> Option<u32> {
+    let cap = numeric_bracket_start_regex().captures(trimmed)?;
+    cap.get(1)?.as_str().parse::<u32>().ok()
+}
+
+fn parse_inline_dot_number(trimmed: &str) -> Option<u32> {
+    let cap = inline_dot_num_regex().captures(trimmed)?;
+    let n = cap.get(1)?.as_str().parse::<u32>().ok()?;
+    if (1..=600).contains(&n) {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+fn parse_standalone_dot_number(trimmed: &str) -> Option<u32> {
+    let rest = trimmed.strip_suffix('.')?;
+    if !rest.is_empty() && rest.len() <= 3 && rest.chars().all(|c| c.is_ascii_digit()) {
+        let n = rest.parse::<u32>().ok()?;
+        if (1..=600).contains(&n) {
+            return Some(n);
+        }
+    }
+    None
+}
+
+fn parse_paren_number(trimmed: &str) -> Option<u32> {
+    let cap = paren_num_start_regex().captures(trimmed)?;
+    let raw = cap.get(1).or_else(|| cap.get(2))?.as_str();
+    let n = raw.parse::<u32>().ok()?;
+    if (1..=600).contains(&n) {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+fn is_post_references_stop_heading(trimmed: &str, prev_nonempty: &str, prev_was_blank: bool) -> bool {
+    if ieee_bio_start_regex().is_match(trimmed) {
+        return true;
+    }
+    if trimmed.chars().count() > 85 {
+        return false;
+    }
+    let clean = trimmed.trim_start_matches('#').trim();
+    if clean.ends_with('.') || clean.ends_with(',') {
+        return false;
+    }
+    if year_regex().is_match(clean) {
+        return false;
+    }
+    if !post_ref_stop_heading_regex().is_match(clean) {
+        return false;
+    }
+    // Guard against stopping mid-entry on a wrapped title fragment:
+    // require either a preceding blank line, a sentence/ref ending on prev line, or an unmistakable heading.
+    let strong_heading = {
+        let low = clean.to_ascii_lowercase();
+        low == "appendix"
+            || low.starts_with("appendix ")
+            || low == "a appendix"
+            || low == "a. appendix"
+            || low.starts_with("supplementary material")
+            || low.starts_with("supplemental material")
+            || low.starts_with("supporting information")
+            || low.starts_with("neurips paper checklist")
+            || low == "acknowledgments"
+            || low == "acknowledgements"
+            || low == "author contributions"
+            || low == "competing interests"
+            || low == "conflicts of interest"
+            || low == "conflict of interest"
+            || low == "biographies"
+            || low == "about the authors"
+            || low == "ethics statement"
+            || low == "broader impact"
+    };
+    if strong_heading {
+        return true;
+    }
+    prev_was_blank
+        || prev_nonempty.ends_with('.')
+        || prev_nonempty.ends_with(')')
+        || prev_nonempty.ends_with(']')
+}
+
+/// Joins a wrapped continuation line onto an accumulated reference entry while repairing
+/// line-broken DOIs (`10.1093/\nrestud/rdy065`, `doi:10\n.1007/...`, `https://doi\n.org/...`),
+/// broken URLs (`https:\n//...`), and line-broken hyphenated words (`representa-\ntion`).
+fn append_ref_line(acc: &mut String, next: &str) {
+    let next = next.trim();
+    if next.is_empty() {
+        return;
+    }
+    if acc.is_empty() {
+        acc.push_str(next);
+        return;
+    }
+
+    // 1. Broken URL/DOI across line breaks (no space!)
+    let last_token = acc.split_whitespace().last().unwrap_or("");
+    let last_tok_lower = last_token.to_ascii_lowercase();
+    let in_url_or_doi = last_tok_lower.contains("http")
+        || last_tok_lower.contains("doi")
+        || last_tok_lower.contains("www.")
+        || last_tok_lower.starts_with("10.")
+        || last_tok_lower.contains("arxiv");
+
+    if acc.ends_with('/')
+        || (in_url_or_doi && (next.starts_with('.') || next.starts_with('/') || next.starts_with('-')))
+        || ((acc.ends_with("http:") || acc.ends_with("https:")) && next.starts_with("//"))
+        || (last_tok_lower == "10." || last_tok_lower.ends_with(":10.") || last_tok_lower == "doi:10")
+            && (next.starts_with('.') || next.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false))
+        || (in_url_or_doi && acc.ends_with('.') && !next.contains(' ') && !next.ends_with('.'))
+    {
+        acc.push_str(next);
+        return;
+    }
+
+    // 2. Hyphenated break at end of line
+    if acc.ends_with('-') && !acc.ends_with("--") && !acc.ends_with(" -") {
+        if in_url_or_doi {
+            acc.push_str(next);
+            return;
+        }
+        if next.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false) {
+            let prefix_word = last_token.trim_end_matches('-').to_ascii_lowercase();
+            let keep_hyphen = matches!(
+                prefix_word.as_str(),
+                "self"
+                    | "pre"
+                    | "non"
+                    | "multi"
+                    | "semi"
+                    | "cross"
+                    | "co"
+                    | "re"
+                    | "sub"
+                    | "auto"
+                    | "meta"
+                    | "end"
+                    | "real"
+                    | "fine"
+                    | "zero"
+                    | "few"
+                    | "high"
+                    | "low"
+                    | "open"
+                    | "large"
+                    | "deep"
+                    | "state"
+                    | "one"
+                    | "two"
+                    | "three"
+                    | "long"
+                    | "short"
+                    | "task"
+                    | "time"
+                    | "word"
+                    | "data"
+                    | "model"
+                    | "human"
+                    | "single"
+                    | "double"
+                    | "first"
+                    | "second"
+                    | "in"
+                    | "out"
+                    | "on"
+                    | "off"
+            );
+            if !keep_hyphen {
+                acc.pop();
+            }
+            acc.push_str(next);
+            return;
+        }
+    }
+
+    acc.push(' ');
+    acc.push_str(next);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BibMode {
+    BracketNumeric,
+    BracketAlpha,
+    InlineDotNumeric,
+    BlockDotNumeric,
+    ParenNumeric,
+    Bulleted,
+    Unnumbered,
+}
+
+fn detect_bib_mode(lines: &[&str]) -> BibMode {
+    let non_empty: Vec<&str> = lines
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    // 1. Bracketed numeric [1], [2], ...
+    let mut bracks: Vec<u32> = Vec::new();
+    for l in &non_empty {
+        if let Some(n) = parse_numeric_bracket(l) {
+            bracks.push(n);
+        }
+    }
+    if bracks.len() >= 3 && bracks.iter().any(|&n| n <= 3) {
+        return BibMode::BracketNumeric;
+    }
+
+    // 2. Alphanumeric bracketed [ADG+ 16], [S1], [Vas17] (must appear near the top of the section)
+    let alpha_count = non_empty.iter().filter(|l| is_alpha_bracket_start(l)).count();
+    let alpha_near_top = non_empty
+        .iter()
+        .take(15)
+        .any(|l| is_alpha_bracket_start(l));
+    if alpha_count >= 3 && alpha_near_top {
+        return BibMode::BracketAlpha;
+    }
+
+    // 3. Inline dot-numbered: "1. Author...", "2. Author..."
+    let mut inline_dots: Vec<u32> = Vec::new();
+    for l in &non_empty {
+        if let Some(n) = parse_inline_dot_number(l) {
+            inline_dots.push(n);
+        }
+    }
+    if inline_dots.len() >= 3 && inline_dots.contains(&1) && inline_dots.contains(&2) {
+        return BibMode::InlineDotNumeric;
+    }
+
+    // 4. Standalone dot-numbered: distinguish MDPI detached column ("1.\n2.\n3.") vs Block ("1.\n\nAuthor...\n\n2.\n\nAuthor...")
+    let mut standalone_dots: Vec<(usize, u32)> = Vec::new();
+    for (idx, l) in non_empty.iter().enumerate() {
+        if let Some(n) = parse_standalone_dot_number(l) {
+            standalone_dots.push((idx, n));
+        }
+    }
+    if standalone_dots.len() >= 3
+        && standalone_dots.iter().any(|&(_, n)| n == 1)
+        && standalone_dots.iter().any(|&(_, n)| n == 2)
+    {
+        let consecutive_pairs = standalone_dots
+            .windows(2)
+            .filter(|w| w[1].0 == w[0].0 + 1)
+            .count();
+        if consecutive_pairs < 2 {
+            return BibMode::BlockDotNumeric;
+        }
+        // Else MDPI detached column -> fall through to Unnumbered (which strips detached numbers & splits bodies)
+    }
+
+    // 5. Parenthesized numeric "(1) Author..." or "1) Author..."
+    let mut parens: Vec<u32> = Vec::new();
+    for l in &non_empty {
+        if let Some(n) = parse_paren_number(l) {
+            parens.push(n);
+        }
+    }
+    if parens.len() >= 3 && parens.contains(&1) && parens.contains(&2) {
+        return BibMode::ParenNumeric;
+    }
+
+    // 6. Markdown bullets (- / * / •)
+    let bullets = non_empty
+        .iter()
+        .filter(|l| l.starts_with("- ") || l.starts_with("* ") || l.starts_with("• "))
+        .count();
+    if bullets >= 2 && bullets * 2 >= non_empty.len().min(10) {
+        return BibMode::Bulleted;
+    }
+
+    // Single or double-item [1] / 1. / - Markdown reference blocks
+    if !bracks.is_empty() {
+        return BibMode::BracketNumeric;
+    }
+    if !inline_dots.is_empty() && inline_dots.contains(&1) {
+        return BibMode::InlineDotNumeric;
+    }
+    if bullets >= 1 {
+        return BibMode::Bulleted;
+    }
+
+    BibMode::Unnumbered
+}
+
+/// Truncates any runaway unlabeled Appendix tail that slipped past stop-heading detection
+/// at the end of a numbered reference entry (e.g., an Appendix starting with `Table 1:` or prose).
+fn trim_runaway_entry_tail(entry: &str) -> String {
+    if entry.len() <= 1400 {
+        return entry.to_string();
+    }
+    // Look for an appendix/table/figure marker after the first 250 chars
+    let start_check = floor_char_boundary(entry, 250);
+    if let Some(m) = appendix_body_marker_regex().find(&entry[start_check..]) {
+        return entry[..start_check + m.start()].trim().to_string();
+    }
+    // Cap at 1400 chars on a sentence boundary
+    let cap = floor_char_boundary(entry, 1400);
+    entry[..cap].trim().to_string()
+}
+
+fn line_ends_reference(prev: &str, current_acc: &str) -> bool {
+    let p = prev.trim();
+    if p.is_empty() {
+        return false;
+    }
+    // Never break if previous line clearly continues mid-clause
+    if p.ends_with(',')
+        || p.ends_with(';')
+        || p.ends_with(':')
+        || p.ends_with('-')
+        || p.ends_with('–')
+        || p.ends_with('/')
+    {
+        return false;
+    }
+    let last_word = p.split_whitespace().last().unwrap_or("").to_ascii_lowercase();
+    if matches!(
+        last_word.as_str(),
+        "and" | "&" | "of" | "in" | "for" | "the" | "to" | "on" | "with" | "from" | "by" | "at" | "a" | "an" | "or"
+    ) {
+        return false;
+    }
+
+    if ref_line_strong_end_regex().is_match(p) {
+        return true;
+    }
+    // Otherwise: ends with sentence period (not a common abbreviation or single initial)
+    // AND the accumulated entry already has a year/DOI/arXiv/URL.
+    if p.ends_with('.') && !trailing_abbrev_regex().is_match(p) {
+        if year_regex().is_match(current_acc)
+            || current_acc.contains("doi")
+            || current_acc.contains("DOI")
+            || current_acc.contains("arXiv")
+            || current_acc.contains("arxiv")
+            || current_acc.contains("http")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn line_starts_new_author_entry(line: &str) -> bool {
+    let s = line.trim();
+    if s.chars().count() < 6 {
+        return false;
+    }
+    // Skip lines that obviously continue a venue, URL, or publisher
+    let low = s.to_ascii_lowercase();
+    if low.starts_with("in ")
+        || low.starts_with("proceedings")
+        || low.starts_with("conference")
+        || low.starts_with("journal")
+        || low.starts_with("transactions")
+        || low.starts_with("international ")
+        || low.starts_with("advances in")
+        || low.starts_with("annual ")
+        || low.starts_with("pages ")
+        || low.starts_with("pp.")
+        || low.starts_with("vol.")
+        || low.starts_with("volume ")
+        || low.starts_with("http")
+        || low.starts_with("doi:")
+        || low.starts_with("arxiv")
+        || low.starts_with("url ")
+        || low.starts_with("issn ")
+        || low.starts_with("association for ")
+        || low.starts_with("ieee ")
+        || low.starts_with("acm ")
+        || low.starts_with("springer")
+        || low.starts_with("available online")
+        || low.starts_with("accessed")
+        || low.starts_with("preprint")
+    {
+        return false;
+    }
+    author_entry_start_regex().is_match(s)
+}
+
+fn split_single_spaced_unnumbered(lines: &[&str]) -> Vec<String> {
+    let mut entries: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut prev_line = "";
+
+    for &raw in lines {
+        let s = raw.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if is_standalone_index_line(s) || is_standalone_page_number(s) || is_running_footer_or_header(s) {
+            continue;
+        }
+        if current.is_empty() {
+            current.push_str(s);
+            prev_line = s;
+            continue;
+        }
+        if current.chars().count() >= 32
+            && line_ends_reference(prev_line, &current)
+            && line_starts_new_author_entry(s)
+        {
+            entries.push(std::mem::take(&mut current));
+            current.push_str(s);
+            prev_line = s;
+        } else {
+            append_ref_line(&mut current, s);
+            prev_line = s;
+        }
+    }
+    if current.chars().count() >= 20 {
+        entries.push(current);
+    }
+    entries
 }
 
 fn parse_references_block(section: &str, self_ids: &HashSet<String>, links: &mut Vec<RawLink>) {
-    // Split section into individual bibliography entries ([1]..., 1. ..., - ..., or blank-line separated)
-    let mut entries: Vec<String> = Vec::new();
-    let mut current = String::new();
-    let start_re = ref_item_start_regex();
+    let raw_lines: Vec<&str> = section.lines().collect();
+    if raw_lines.is_empty() {
+        return;
+    }
 
-    for line in section.lines() {
-        let trimmed = line.trim();
+    // Detect repeated short lines across pages inside References (running headers/footers)
+    let mut line_freq: HashMap<&str, usize> = HashMap::new();
+    for &line in &raw_lines {
+        let t = line.trim();
+        if t.len() >= 3
+            && t.chars().count() <= 90
+            && !is_standalone_index_line(t)
+            && !t.contains("doi:")
+            && !t.contains("http")
+            && !t.contains("arXiv")
+            && !t.starts_with('[')
+        {
+            *line_freq.entry(t).or_insert(0) += 1;
+        }
+    }
+    let repeated_headers: HashSet<&str> = line_freq
+        .into_iter()
+        .filter(|&(_, count)| count >= 2)
+        .map(|(line, _)| line)
+        .collect();
+
+    let mode = detect_bib_mode(&raw_lines);
+
+    // Truncate at post-references stop heading (Appendix, Checklist, Biographies, etc.),
+    // while guarding numbered bibliographies from stopping if the next sequential marker follows.
+    let mut active_lines: Vec<&str> = Vec::with_capacity(raw_lines.len());
+    let mut seen_nonempty = 0usize;
+    let mut prev_nonempty = "";
+    let mut prev_was_blank = true;
+
+    for (idx, &raw) in raw_lines.iter().enumerate() {
+        let trimmed = raw.trim();
         if trimmed.is_empty() {
-            if !current.trim().is_empty() {
-                entries.push(std::mem::take(&mut current));
-            }
+            active_lines.push("");
+            prev_was_blank = true;
             continue;
         }
-        // Stop if we hit an Appendix heading after References
-        let lower = trimmed.to_ascii_lowercase();
-        if lower == "appendix"
-            || lower.starts_with("appendix a")
-            || lower.starts_with("## appendix")
-            || lower.starts_with("# appendix")
-        {
-            break;
+        if repeated_headers.contains(trimmed) || is_running_footer_or_header(trimmed) {
+            continue;
         }
-        if start_re.is_match(trimmed) && !current.trim().is_empty() {
-            entries.push(std::mem::take(&mut current));
+        if seen_nonempty >= 4 && is_post_references_stop_heading(trimmed, prev_nonempty, prev_was_blank) {
+            // In numbered modes, verify no numbered reference marker resumes right below!
+            let resumes_numbered = matches!(
+                mode,
+                BibMode::BracketNumeric | BibMode::InlineDotNumeric | BibMode::BlockDotNumeric | BibMode::ParenNumeric
+            ) && raw_lines[idx + 1..]
+                .iter()
+                .take(12)
+                .any(|l| {
+                    let t = l.trim();
+                    match mode {
+                        BibMode::BracketNumeric => parse_numeric_bracket(t).is_some(),
+                        BibMode::InlineDotNumeric => parse_inline_dot_number(t).is_some(),
+                        BibMode::BlockDotNumeric => parse_standalone_dot_number(t).is_some(),
+                        BibMode::ParenNumeric => parse_paren_number(t).is_some(),
+                        _ => false,
+                    }
+                });
+            if !resumes_numbered {
+                break;
+            }
         }
-        if !current.is_empty() {
-            current.push(' ');
-        }
-        current.push_str(trimmed);
+        active_lines.push(trimmed);
+        seen_nonempty += 1;
+        prev_nonempty = trimmed;
+        prev_was_blank = false;
     }
-    if !current.trim().is_empty() {
-        entries.push(current);
+
+    let mut entries: Vec<String> = Vec::new();
+
+    match mode {
+        BibMode::BracketNumeric => {
+            let mut current = String::new();
+            let mut started = false;
+            for &line in &active_lines {
+                if line.is_empty() || is_standalone_page_number(line) {
+                    continue;
+                }
+                if parse_numeric_bracket(line).is_some() {
+                    if !current.is_empty() {
+                        entries.push(trim_runaway_entry_tail(&std::mem::take(&mut current)));
+                    }
+                    started = true;
+                    current.push_str(line);
+                } else if started {
+                    // Stop appending runaway unlabeled Appendix prose
+                    if current.len() <= 2200 {
+                        append_ref_line(&mut current, line);
+                    }
+                }
+            }
+            if !current.is_empty() {
+                entries.push(trim_runaway_entry_tail(&current));
+            }
+        }
+        BibMode::BracketAlpha => {
+            let mut current = String::new();
+            let mut started = false;
+            for &line in &active_lines {
+                if line.is_empty() || is_standalone_page_number(line) {
+                    continue;
+                }
+                if is_alpha_bracket_start(line) {
+                    if !current.is_empty() {
+                        entries.push(trim_runaway_entry_tail(&std::mem::take(&mut current)));
+                    }
+                    started = true;
+                    current.push_str(line);
+                } else if started && current.len() <= 2200 {
+                    append_ref_line(&mut current, line);
+                }
+            }
+            if !current.is_empty() {
+                entries.push(trim_runaway_entry_tail(&current));
+            }
+        }
+        BibMode::InlineDotNumeric => {
+            let mut current = String::new();
+            let mut last_num: u32 = 0;
+            for &line in &active_lines {
+                if line.is_empty() || is_standalone_page_number(line) {
+                    continue;
+                }
+                if let Some(n) = parse_inline_dot_number(line) {
+                    let valid_next = (last_num == 0 && n <= 5)
+                        || (n > last_num && n <= last_num + 15);
+                    if valid_next {
+                        if !current.is_empty() {
+                            entries.push(trim_runaway_entry_tail(&std::mem::take(&mut current)));
+                        }
+                        last_num = n;
+                        current.push_str(line);
+                        continue;
+                    }
+                }
+                if last_num > 0 && current.len() <= 2200 {
+                    append_ref_line(&mut current, line);
+                }
+            }
+            if !current.is_empty() {
+                entries.push(trim_runaway_entry_tail(&current));
+            }
+        }
+        BibMode::BlockDotNumeric => {
+            let mut current = String::new();
+            let mut last_num: u32 = 0;
+            for &line in &active_lines {
+                if line.is_empty() {
+                    continue;
+                }
+                if let Some(n) = parse_standalone_dot_number(line) {
+                    let valid_next = (last_num == 0 && n <= 5)
+                        || (n > last_num && n <= last_num + 15);
+                    if valid_next {
+                        if !current.is_empty() {
+                            entries.push(trim_runaway_entry_tail(&std::mem::take(&mut current)));
+                        }
+                        last_num = n;
+                        continue;
+                    }
+                }
+                if is_standalone_page_number(line) {
+                    continue;
+                }
+                if last_num > 0 && current.len() <= 2200 {
+                    append_ref_line(&mut current, line);
+                }
+            }
+            if !current.is_empty() {
+                entries.push(trim_runaway_entry_tail(&current));
+            }
+        }
+        BibMode::ParenNumeric => {
+            let mut current = String::new();
+            let mut last_num: u32 = 0;
+            for &line in &active_lines {
+                if line.is_empty() || is_standalone_page_number(line) {
+                    continue;
+                }
+                if let Some(n) = parse_paren_number(line) {
+                    let valid_next = (last_num == 0 && n <= 5)
+                        || (n > last_num && n <= last_num + 15);
+                    if valid_next {
+                        if !current.is_empty() {
+                            entries.push(trim_runaway_entry_tail(&std::mem::take(&mut current)));
+                        }
+                        last_num = n;
+                        current.push_str(line);
+                        continue;
+                    }
+                }
+                if last_num > 0 && current.len() <= 2200 {
+                    append_ref_line(&mut current, line);
+                }
+            }
+            if !current.is_empty() {
+                entries.push(trim_runaway_entry_tail(&current));
+            }
+        }
+        BibMode::Bulleted => {
+            let mut current = String::new();
+            for &line in &active_lines {
+                if line.is_empty() {
+                    if !current.is_empty() {
+                        entries.push(std::mem::take(&mut current));
+                    }
+                    continue;
+                }
+                if (line.starts_with("- ") || line.starts_with("* ") || line.starts_with("• "))
+                    && !current.is_empty()
+                {
+                    entries.push(std::mem::take(&mut current));
+                }
+                append_ref_line(&mut current, line);
+            }
+            if !current.is_empty() {
+                entries.push(current);
+            }
+        }
+        BibMode::Unnumbered => {
+            // Group into blank-line-separated paragraphs (stripping standalone index/page numbers)
+            let mut paragraphs: Vec<Vec<&str>> = Vec::new();
+            let mut cur_para: Vec<&str> = Vec::new();
+            for &line in &active_lines {
+                if line.is_empty() {
+                    if !cur_para.is_empty() {
+                        paragraphs.push(std::mem::take(&mut cur_para));
+                    }
+                    continue;
+                }
+                if is_standalone_index_line(line) || is_standalone_page_number(line) {
+                    continue;
+                }
+                cur_para.push(line);
+            }
+            if !cur_para.is_empty() {
+                paragraphs.push(cur_para);
+            }
+
+            // Decide if entries are blank-line separated (Frontiers, PLOS ONE) vs single-spaced
+            // (JMLR, ICML/PMLR, NeurIPS, ACL/EMNLP, MDPI bodies, LIPIcs bodies, Econometrics)
+            let substantive_paras: Vec<&Vec<&str>> = paragraphs
+                .iter()
+                .filter(|p| {
+                    let joined = p.join(" ");
+                    joined.chars().count() >= 30
+                        && (year_regex().is_match(&joined)
+                            || joined.contains("doi")
+                            || joined.contains("http")
+                            || joined.contains("arXiv"))
+                })
+                .collect();
+            let avg_lines_per_para = if substantive_paras.is_empty() {
+                99.0
+            } else {
+                substantive_paras.iter().map(|p| p.len()).sum::<usize>() as f64
+                    / substantive_paras.len() as f64
+            };
+
+            if substantive_paras.len() >= 6 && avg_lines_per_para <= 5.5 {
+                // Blank-line separated bibliography (merge orphan fragments & split any merged multi-entry blocks)
+                for para in paragraphs {
+                    if para.len() >= 6 {
+                        entries.extend(split_single_spaced_unnumbered(&para));
+                        continue;
+                    }
+                    let mut joined = String::new();
+                    for l in &para {
+                        append_ref_line(&mut joined, l);
+                    }
+                    let trimmed = joined.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    // If this tiny block is clearly a continuation (URL/DOI/pages/lowercase start), merge into previous
+                    let is_continuation = !entries.is_empty()
+                        && (trimmed.len() < 28
+                            || trimmed.starts_with("http")
+                            || trimmed.starts_with("doi:")
+                            || trimmed.starts_with("DOI:")
+                            || trimmed.starts_with("arXiv:")
+                            || trimmed.starts_with("pp.")
+                            || trimmed.starts_with("pages ")
+                            || trimmed
+                                .chars()
+                                .next()
+                                .map(|c| c.is_lowercase())
+                                .unwrap_or(false));
+                    if is_continuation {
+                        if let Some(last) = entries.last_mut() {
+                            append_ref_line(last, trimmed);
+                        }
+                    } else {
+                        entries.push(joined);
+                    }
+                }
+            } else {
+                // Single-spaced unnumbered bibliography (or MDPI / LIPIcs detached-column bodies)
+                entries = split_single_spaced_unnumbered(&active_lines);
+            }
+        }
     }
 
     for entry in entries {
@@ -969,10 +2014,7 @@ fn parse_references_block(section: &str, self_ids: &HashSet<String>, links: &mut
 }
 
 fn push_reference_entry(entry: &str, self_ids: &HashSet<String>, links: &mut Vec<RawLink>) {
-    let cleaned = ref_item_start_regex()
-        .replace(entry.trim(), "")
-        .trim()
-        .to_string();
+    let cleaned = strip_ref_item_prefix(entry.trim());
     if cleaned.len() < 4 {
         return;
     }
@@ -990,7 +2032,7 @@ fn push_reference_entry(entry: &str, self_ids: &HashSet<String>, links: &mut Vec
         return;
     }
 
-    // 1. Prefer DOI if present inside this reference entry
+    // 1. Prefer DOI if present inside this reference entry (repairing any line-break spaces)
     if let Some(doi) = find_first_doi(&cleaned) {
         let canonical = format!("doi:{doi}");
         if !self_ids.contains(&canonical) {
@@ -1042,7 +2084,58 @@ fn push_reference_entry(entry: &str, self_ids: &HashSet<String>, links: &mut Vec
                 kind: RawLinkKind::Citation,
             });
         }
+        return;
     }
+
+    // 5. Fallback for short software/URL references (e.g. "[1] Akka. https://akka.io/.")
+    if let Some((canonical_key, display_label)) = canonicalize_url_reference(&cleaned) {
+        if !self_ids.contains(&canonical_key) {
+            links.push(RawLink {
+                target: canonical_key,
+                display: Some(display_label),
+                kind: RawLinkKind::Citation,
+            });
+        }
+    }
+}
+
+fn strip_ref_item_prefix(entry: &str) -> String {
+    let s = ref_item_start_regex().replace(entry, "").trim().to_string();
+    if is_alpha_bracket_start(&s) {
+        alpha_bracket_start_regex().replace(&s, "").trim().to_string()
+    } else {
+        s
+    }
+}
+
+fn canonicalize_url_reference(entry: &str) -> Option<(String, String)> {
+    let url_m = url_token_regex().find(entry)?;
+    let url = url_m.as_str().trim_end_matches(['.', ',', ';', ')', ']']);
+    let without_proto = url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_start_matches("www.")
+        .trim_end_matches('/');
+    let slug: String = without_proto
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|p| !p.is_empty())
+        .take(6)
+        .collect::<Vec<_>>()
+        .join("-");
+    if slug.len() < 4 {
+        return None;
+    }
+    let before_url = entry[..url_m.start()].trim().trim_end_matches(['.', ',', ':', ' ']);
+    let label = if before_url.chars().count() >= 3 && before_url.chars().count() <= 48 {
+        truncate_title(before_url, 38)
+    } else {
+        truncate_title(without_proto, 38)
+    };
+    Some((format!("ref:url:{slug}"), label))
 }
 
 /// Extracts a stable canonical key (`ref:<year>:<title_slug>` or `ref:title:<title_slug>`)
@@ -1072,80 +2165,344 @@ fn build_friendly_ref_label(entry: &str) -> Option<String> {
     canonicalize_bib_reference(entry).map(|(_, label)| label)
 }
 
-fn extract_title_from_ref_entry(entry: &str) -> Option<String> {
-    // 1. Quoted title: "Attention Is All You Need" or “...”
-    if let Some(cap) = quoted_title_regex().captures(entry) {
-        if let Some(m) = cap.get(1) {
-            let t = m.as_str().trim().trim_end_matches([',', '.', ';']);
-            if t.split_whitespace().count() >= 2 && t.len() >= 8 {
-                return Some(t.to_string());
-            }
-        }
-    }
+/// Splits a bibliography entry on sentence-ending periods (`. `) WITHOUT splitting after
+/// single-letter author initials (`A.`, `J.-C.`), `vs.`, `e.g.`, `Proc.`, etc., while
+/// cleanly splitting AFTER `et al.` so the author list stays in segment 0 and the title in segment 1!
+fn split_bib_sentences(entry: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = entry.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
 
-    // 2. APA / author-year format: Authors (2017). Title goes here. Venue...
-    if let Some(cap) = after_year_paren_regex().captures(entry) {
-        if let Some(m) = cap.get(1) {
-            let t = m.as_str().trim().trim_matches(['"', '\'', ' ']);
-            if t.split_whitespace().count() >= 2 && t.len() >= 8 {
-                return Some(t.to_string());
-            }
-        }
-    }
+    while i + 1 < bytes.len() {
+        let is_delim = (bytes[i] == b'.' || bytes[i] == b'?' || bytes[i] == b'!')
+            && bytes[i + 1] == b' ';
+        if is_delim {
+            let seg_before = &entry[start..i];
+            let skip_split = if bytes[i] == b'.' {
+                let last_word = seg_before
+                    .split(|c: char| c.is_whitespace() || c == ',' || c == ';' || c == '(' || c == '-')
+                    .last()
+                    .unwrap_or("");
+                let is_single_initial = last_word.chars().count() == 1
+                    && last_word.chars().next().map(|c| c.is_uppercase()).unwrap_or(false);
+                // Check if two-letter fused initials like "C.C." or "J.E."
+                let is_dotted_initial = last_word.len() >= 3
+                    && last_word.chars().enumerate().all(|(idx, c)| {
+                        if idx % 2 == 0 {
+                            c.is_uppercase()
+                        } else {
+                            c == '.'
+                        }
+                    });
+                let low = last_word.to_ascii_lowercase();
+                let is_non_ending_abbrev = matches!(
+                    low.as_str(),
+                    "vs" | "e.g"
+                        | "i.e"
+                        | "dr"
+                        | "mr"
+                        | "mrs"
+                        | "ms"
+                        | "st"
+                        | "no"
+                        | "vol"
+                        | "pp"
+                        | "ed"
+                        | "eds"
+                        | "proc"
+                        | "conf"
+                        | "int"
+                        | "trans"
+                        | "soc"
+                        | "univ"
+                        | "dept"
+                        | "rep"
+                        | "tech"
+                        | "art"
+                        | "fig"
+                        | "eq"
+                        | "jan"
+                        | "feb"
+                        | "mar"
+                        | "apr"
+                        | "jun"
+                        | "jul"
+                        | "aug"
+                        | "sep"
+                        | "sept"
+                        | "oct"
+                        | "nov"
+                        | "dec"
+                        | "jr"
+                        | "sr"
+                );
+                // Note: do NOT skip after "et al." — "et al." ends the author list!
+                is_single_initial || is_dotted_initial || is_non_ending_abbrev
+            } else {
+                false
+            };
 
-    // 3. Period-separated segments: Authors. Title. Venue, Year.
-    // Pick the first substantive non-author segment (skipping short initials like "A." / "et al.")
-    let segments: Vec<&str> = entry.split(". ").collect();
-    if segments.len() >= 2 {
-        for seg in &segments[1..] {
-            let s = seg.trim().trim_end_matches('.');
-            let words: Vec<&str> = s.split_whitespace().collect();
-            if words.len() >= 3 && s.len() >= 12 {
-                let lower = s.to_ascii_lowercase();
-                if lower.starts_with("in ")
-                    || lower.starts_with("proceedings")
-                    || lower.starts_with("http")
-                    || lower.starts_with("doi:")
-                    || lower.starts_with("arxiv")
-                {
-                    continue;
+            if !skip_split {
+                let piece = entry[start..=i].trim().trim_end_matches('.');
+                if !piece.is_empty() {
+                    out.push(piece);
                 }
+                start = i + 2;
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let tail = entry[start..].trim().trim_end_matches('.');
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn is_likely_venue_or_meta_segment(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.starts_with("in ")
+        || lower.starts_with("in:")
+        || lower.starts_with("proceedings")
+        || lower.starts_with("proc.")
+        || lower.starts_with("http")
+        || lower.starts_with("www.")
+        || lower.starts_with("doi:")
+        || lower.starts_with("arxiv")
+        || lower.starts_with("corr ")
+        || lower.starts_with("accessed")
+        || lower.starts_with("available online")
+        || lower.starts_with("retrieved ")
+        || lower.starts_with("url ")
+        || lower.starts_with("issn ")
+        || lower.starts_with("isbn ")
+        || lower.starts_with("pp.")
+        || lower.starts_with("pages ")
+        || lower.starts_with("vol.")
+        || lower.starts_with("volume ")
+        || lower.starts_with("ieee ")
+        || lower.starts_with("acm ")
+        || lower.starts_with("springer")
+        || lower.starts_with("association for computational linguistics")
+        || lower.starts_with("advances in neural information")
+        || lower.starts_with("international conference on ")
+        || lower.starts_with("journal of ")
+        || lower.starts_with("transactions on ")
+        || lower.starts_with("neural information processing")
+        || lower.starts_with("technical report")
+        || lower.starts_with("phd thesis")
+        || lower.starts_with("master's thesis")
+        || lower.starts_with("m.s. thesis")
+        || lower == "[n.d.]"
+        || lower == "n.d"
+        || s.chars().all(|c| c.is_ascii_digit() || c == 'a' || c == 'b' || c == 'c')
+}
+
+fn is_likely_author_segment(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.ends_with("et al") || trimmed.ends_with("et al.") || trimmed.ends_with(", editor") || trimmed.ends_with(", editors") {
+        return true;
+    }
+    // High density of commas and single-letter initials (e.g. "Y. Bengio, P. Simard, and P. Frasconi")
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.is_empty() {
+        return true;
+    }
+    let initials = words
+        .iter()
+        .filter(|w| {
+            let clean = w.trim_matches([',', ';', '.']);
+            clean.len() == 1 && clean.chars().next().map(|c| c.is_uppercase()).unwrap_or(false)
+        })
+        .count();
+    let commas = trimmed.matches(',').count() + trimmed.matches(';').count();
+    if initials >= 2 && (commas >= 1 || words.len() <= 6) {
+        return true;
+    }
+    // Small-caps spaced surnames like "C HEN , T., L I , M."
+    if commas >= 2 && initials * 3 >= words.len() {
+        return true;
+    }
+    false
+}
+
+fn extract_title_from_ref_entry(entry: &str) -> Option<String> {
+    // 1. Quoted title: "...", “...”, ‘‘...’’ (IEEE Access), ``...'', «...»
+    if let Some(cap) = quoted_title_regex().captures(entry) {
+        for idx in 1..=5 {
+            if let Some(m) = cap.get(idx) {
+                let t = m.as_str().trim().trim_end_matches([',', '.', ';', ':']);
+                if t.split_whitespace().count() >= 2 && t.chars().count() >= 6 {
+                    return Some(t.to_string());
+                }
+            }
+        }
+    }
+
+    // 2. Springer LNCS format: "Authors.: Title. In: Venue (Year)" or "et al.: Title (Year)"
+    if let Some(cap) = springer_colon_title_regex().captures(entry) {
+        if let Some(m) = cap.get(1) {
+            let t = m
+                .as_str()
+                .trim()
+                .trim_end_matches(['.', ',', ';'])
+                .trim();
+            if t.split_whitespace().count() >= 2
+                && t.chars().count() >= 6
+                && !is_likely_venue_or_meta_segment(t)
+            {
+                return Some(t.to_string());
+            }
+        }
+    }
+
+    // 3. Author-Year formats:
+    //    - APA: Authors (2017). Title goes here. Venue...
+    //    - ACL/ACM/VLDB bare year: Authors. 2018. Title goes here. Venue...
+    //    - Crypto/Elsevier comma year: Authors, 2003. Title goes here. Venue...
+    //    - [n.d.]: Apache Arrow. [n.d.]. Title goes here. https://...
+    if let Some(m) = after_year_boundary_regex().find(entry) {
+        let rest = entry[m.end()..].trim();
+        let sentences = split_bib_sentences(rest);
+        if let Some(&first) = sentences.first() {
+            let clean = first
+                .trim()
+                .trim_matches(['"', '\'', '“', '”', '‘', '’', ' '])
+                .trim_end_matches(['.', ',', ';']);
+            // Strip trailing URL if attached without a period
+            let clean = url_token_regex()
+                .find(clean)
+                .map(|um| clean[..um.start()].trim().trim_end_matches(['.', ',', ':']))
+                .unwrap_or(clean);
+            if clean.split_whitespace().count() >= 2
+                && clean.chars().count() >= 6
+                && !is_likely_venue_or_meta_segment(clean)
+            {
+                return Some(clean.to_string());
+            }
+        }
+    }
+
+    // 4. Author-initial-aware sentence splitting: Authors. Title. Venue, Year.
+    let segments = split_bib_sentences(entry);
+    if segments.len() >= 2 {
+        for &seg in &segments[1..] {
+            let s = seg.trim().trim_end_matches(['.', ',', ';']);
+            // Strip trailing URL if attached
+            let s = url_token_regex()
+                .find(s)
+                .map(|um| s[..um.start()].trim().trim_end_matches(['.', ',', ':']))
+                .unwrap_or(s);
+            let words = s.split_whitespace().count();
+            if words >= 2
+                && s.chars().count() >= 6
+                && !is_likely_venue_or_meta_segment(s)
+                && !is_likely_author_segment(s)
+            {
                 return Some(s.to_string());
             }
         }
+        // Check segment 0 for short software/web entries like "Amazon EC2. http://aws.amazon.com/ec2."
+        let first = segments[0].trim();
+        let has_url_later = segments[1..]
+            .iter()
+            .any(|s| s.contains("http") || s.contains("www.") || s.contains(".org/") || s.contains(".com/"));
+        if has_url_later
+            && first.split_whitespace().count() >= 2
+            && first.chars().count() >= 6
+            && !is_likely_author_segment(first)
+        {
+            return Some(first.to_string());
+        }
     }
 
-    // 4. Plain short paper title (e.g. YAML `references: ["Attention Is All You Need"]`)
-    if entry.split_whitespace().count() >= 2 && entry.len() <= 140 && !entry.contains("http") {
-        return Some(entry.trim().trim_end_matches('.').to_string());
+    // 5. Comma-separated Math/Physics (AMS / Phys. Rev.) format:
+    //    "F. Petrovich, N. Canosa, and R. Rossignoli, Ground-state separability..., Phys. Rev. A 105 (2022)."
+    if let Some(comma_title) = extract_comma_separated_title(entry) {
+        return Some(comma_title);
+    }
+
+    // 6. Plain short paper title or software citation (stripping trailing URL/Accessed clause)
+    let stripped = url_token_regex()
+        .find(entry)
+        .map(|um| entry[..um.start()].trim().trim_end_matches(['.', ',', ':']))
+        .unwrap_or(entry.trim().trim_end_matches('.'));
+    if stripped.split_whitespace().count() >= 2
+        && stripped.chars().count() >= 6
+        && stripped.chars().count() <= 140
+        && !is_likely_venue_or_meta_segment(stripped)
+        && !is_likely_author_segment(stripped)
+    {
+        return Some(stripped.to_string());
     }
 
     None
 }
 
+fn extract_comma_separated_title(entry: &str) -> Option<String> {
+    // If there's an " and <Author>, " clause, start scanning right after that comma
+    let scan_from = if let Some(m) = and_author_comma_regex().find(entry) {
+        &entry[m.end()..]
+    } else if let Some((_, rest)) = entry.split_once(", ") {
+        rest
+    } else {
+        return None;
+    };
+
+    for part in scan_from.split(", ") {
+        let p = part.trim().trim_end_matches(['.', ';']);
+        // Strip trailing "(2022)" if directly attached to title
+        let p = trailing_year_paren_regex().replace(p, "").trim().to_string();
+        if p.split_whitespace().count() >= 3
+            && p.chars().count() >= 14
+            && !is_likely_author_segment(&p)
+            && !is_likely_venue_or_meta_segment(&p)
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
 fn extract_first_surname(entry: &str) -> Option<String> {
     let prefix = entry
-        .split(['(', '"', '“'])
+        .split(['(', '"', '“', '‘', '«'])
         .next()
         .unwrap_or(entry)
         .trim();
+    // Collapse small-caps spaced surname like "B OUCHERON , S." -> "Boucheron"
+    let normalized_prefix = if let Some(cap) = small_caps_surname_regex().captures(prefix) {
+        let first = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        let rest = cap.get(2).map(|m| m.as_str()).unwrap_or("");
+        return Some(format!("{}{}", first, rest.to_lowercase()));
+    } else {
+        prefix
+    };
     // Handle "Vaswani, A." -> "Vaswani"
-    if let Some((before_comma, _)) = prefix.split_once(',') {
+    if let Some((before_comma, _)) = normalized_prefix.split_once(',') {
         let token = before_comma
             .split_whitespace()
             .last()
             .unwrap_or("")
             .trim_matches('.');
-        if token.len() >= 3 && token.chars().all(|c| c.is_alphabetic() || c == '-') {
+        if token.chars().count() >= 3
+            && token.chars().all(|c| c.is_alphabetic() || c == '-' || c == '\'' || c == '’')
+        {
             return Some(token.to_string());
         }
     }
     // Handle "A. Vaswani and ..." -> first word >= 3 chars not an initial
-    for word in prefix.split_whitespace().take(4) {
+    for word in normalized_prefix.split_whitespace().take(4) {
         let clean = word.trim_matches([',', '.', ';']);
-        if clean.len() >= 3
+        if clean.chars().count() >= 3
             && clean.chars().next().map(|c| c.is_uppercase()).unwrap_or(false)
-            && clean.chars().all(|c| c.is_alphabetic() || c == '-')
+            && clean.chars().all(|c| c.is_alphabetic() || c == '-' || c == '\'' || c == '’')
             && !matches!(clean, "The" | "And" | "For" | "With")
         {
             return Some(clean.to_string());
@@ -1162,9 +2519,9 @@ pub fn normalized_title_slug(title: &str) -> Option<String> {
         "at", "as", "into", "using", "toward", "towards",
     ];
     let words: Vec<String> = title
-        .to_ascii_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| w.len() >= 2 && !STOPWORDS.contains(w))
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 2 && !STOPWORDS.contains(&w))
         .take(6)
         .map(|w| w.to_string())
         .collect();
@@ -1284,20 +2641,21 @@ fn normalize_venue_tag(raw: &str) -> Option<String> {
 
 fn normalize_research_tag(raw: &str) -> Option<String> {
     let trimmed = trim_quotes(raw).trim_start_matches('#').trim();
-    if trimmed.len() < 2 || trimmed.len() > 42 {
+    let char_count = trimmed.chars().count();
+    if !(2..=42).contains(&char_count) {
         return None;
     }
     let slug: String = trimmed
-        .to_ascii_lowercase()
+        .to_lowercase()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '/' || c == '_' { c } else { '-' })
+        .map(|c| if c.is_alphanumeric() || c == '/' || c == '_' { c } else { '-' })
         .collect();
     let slug = slug
         .split('-')
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("-");
-    if slug.len() < 2 || slug.chars().all(|c| c.is_ascii_digit()) {
+    if slug.chars().count() < 2 || slug.chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
     Some(slug)
@@ -1400,9 +2758,20 @@ fn clean_bib_value(raw: &str) -> String {
 }
 
 pub fn find_first_doi(text: &str) -> Option<String> {
-    doi_regex()
+    if let Some(doi) = doi_regex()
         .find(text)
         .and_then(|m| normalize_doi(m.as_str()))
+    {
+        return Some(doi);
+    }
+    // Repair line-break spaces inside DOIs (e.g. "doi:10 .1007/s00145..." or "10.1145/ 3293611")
+    if text.contains("10.") || text.contains("10 .") {
+        let repaired = broken_doi_space_regex().replace_all(text, "$1$2");
+        return doi_regex()
+            .find(&repaired)
+            .and_then(|m| normalize_doi(m.as_str()));
+    }
+    None
 }
 
 pub fn normalize_doi(raw: &str) -> Option<String> {
@@ -1469,11 +2838,29 @@ fn split_yaml_inline_items(val: &str) -> Vec<&str> {
     } else {
         trimmed
     };
-    inner
-        .split([',', ';'])
-        .map(|s| trim_quotes(s.trim()))
-        .filter(|s| !s.is_empty())
-        .collect()
+    let mut items = Vec::new();
+    let mut start = 0usize;
+    let mut in_quote: Option<char> = None;
+    for (idx, ch) in inner.char_indices() {
+        match in_quote {
+            Some(q) if ch == q => in_quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => in_quote = Some(ch),
+            None if ch == ',' || ch == ';' => {
+                let piece = trim_quotes(inner[start..idx].trim());
+                if !piece.is_empty() {
+                    items.push(piece);
+                }
+                start = idx + ch.len_utf8();
+            }
+            None => {}
+        }
+    }
+    let tail = trim_quotes(inner[start..].trim());
+    if !tail.is_empty() {
+        items.push(tail);
+    }
+    items
 }
 
 fn trim_quotes(s: &str) -> &str {
@@ -1546,17 +2933,26 @@ fn doi_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"10\.\d{4,9}/[-._;()/:A-Za-z0-9]+").unwrap())
 }
 
+fn broken_doi_space_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(10(?:\.\d{4,9})?[/.\-])\s+([.\-A-Za-z0-9_/;()]+)").unwrap()
+    })
+}
+
 fn arxiv_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:arxiv[:\s/]+|arxiv\.org/(?:abs|pdf)/)(\d{4}\.\d{4,5}(?:v\d+)?)")
-            .unwrap()
+        Regex::new(
+            r"(?i)(?:arxiv[:\s/]+|arxiv\.org/(?:abs|pdf)/|(?:corr[,\s]+|arxiv[,\s]+)?\babs/)(\d{4}\.\d{4,5}(?:v\d+)?)",
+        )
+        .unwrap()
     })
 }
 
 fn year_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b(?:19[5-9]\d|20[0-3]\d)\b").unwrap())
+    RE.get_or_init(|| Regex::new(r"\b(?:18\d{2}|19\d{2}|20[0-3]\d)\b").unwrap())
 }
 
 fn pandoc_bracket_cite_regex() -> &'static Regex {
@@ -1579,24 +2975,177 @@ fn keywords_line_regex() -> &'static Regex {
 fn references_heading_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?im)^(?:#{1,4}\s*)?(?:\d+\.?\s*)?(?:references|bibliography|works\s+cited)\s*$")
-            .unwrap()
+        Regex::new(
+            r"(?im)^[ \t]*(?:#{1,4}[ \t]*)?(?:(?:[IVXLC]+|\d+(?:\.\d+)*)\.?[ \t]+)?(?:r[ \t]*e[ \t]*f[ \t]*e[ \t]*r[ \t]*e[ \t]*n[ \t]*c[ \t]*e[ \t]*s(?:[ \t]+(?:and|&)[ \t]+notes)?|bibliography|works[ \t]+cited|literature[ \t]+cited|bibliograf[ií]a|referencias|r[eé]f[eé]rences)[ \t.:]*$",
+        )
+        .unwrap()
     })
 }
 
 fn ref_item_start_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^(?:\[\d+\]|\d+\.\s+|[-*]\s+)\s*").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"^(?:\[\d{1,3}\]|\(\d{1,3}\)|\d{1,3}[.)]|[-*•])\s+").unwrap()
+    })
+}
+
+fn numeric_bracket_start_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\[(\d{1,3})\](?:\s|$)").unwrap())
+}
+
+fn bracket_one_start_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?m)^\[1\]\s+\S").unwrap())
+}
+
+fn bracket_two_start_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?m)^\[2\]\s+\S").unwrap())
+}
+
+fn bracket_three_start_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?m)^\[3\]\s+\S").unwrap())
+}
+
+fn dot_one_start_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?m)^1\.(?:\s+\S|\s*$)").unwrap())
+}
+
+fn dot_two_start_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?m)^2\.(?:\s+\S|\s*$)").unwrap())
+}
+
+fn detached_seq_start_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?m)^1\.?\s*\n+(?:2\.?\s*\n+)?3\.?\s*$").unwrap())
+}
+
+fn inline_dot_num_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"^(\d{1,3})\.\s+[\p{Lu}"“‘(]"#).unwrap())
+}
+
+fn paren_num_start_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^(?:\((\d{1,3})\)|(\d{1,3})\))\s+\S").unwrap())
+}
+
+fn alpha_bracket_start_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\[([A-Za-z][A-Za-z0-9+.,' -]{0,18})\](?:\s+|$)").unwrap())
+}
+
+fn bib_keyword_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:doi|arxiv|crossref|pubmed|vol\.|pp\.|pages|proceedings|journal|in\s+proc|press|editores|editorial|ieee|acm|springer)\b",
+        )
+        .unwrap()
+    })
+}
+
+fn post_ref_stop_heading_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^(?:appendix(?:\s+[a-z0-9]+)?(?:\s*[:.\-].*)?|a\.?\s+(?:appendix|additional|supplementary|supplemental|proofs?|experimental|implementation|details?|ablation|dataset|hyperparameter|notation|background|extended|ethics|broader|limitations|checklist)\b.*|a\.1\s+[A-Z].*|supplementary\s+(?:material|information|data|methods|figures|tables|text|appendix).*|supplemental\s+(?:material|information|text).*|supporting\s+information.*|additional\s+information.*|acknowledg(?:e)?ments?\b.*|author\s+contributions?\b.*|funding\b.*|competing\s+interests?\b.*|conflict(?:s)?\s+of\s+interest.*|data\s+availability.*|ethics\s+statement.*|broader\s+impact.*|neurips\s+paper\s+checklist.*|paper\s+checklist.*|checklist\b.*|biograph(?:y|ies)\b.*|about\s+the\s+authors.*|publisher['’]?s\s+note.*|disclaimer.*)$",
+        )
+        .unwrap()
+    })
+}
+
+fn ieee_bio_start_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"^[A-Z][A-Z\s.\-']{3,45}(?:\([^)]*IEEE[^)]*\))?\s+(?:received|is currently|graduated|was born|earned|obtained)\b",
+        )
+        .unwrap()
+    })
+}
+
+fn appendix_body_marker_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\b(?:Table\s+\d+\s*:|Figure\s+\d+\s*:|Fig\.\s+\d+\.\s+Example|Theorem\s+\d+\.|Lemma\s+\d+\.|Appendix\s+[A-Z]\b)").unwrap()
+    })
+}
+
+fn ref_line_strong_end_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:\b(?:18|19|20)\d{2}[a-z]?\.?|\((?:18|19|20)\d{2}[a-z]?\)\.?|\(unpublished\)\.?|in\s+preparation\.?|to\s+appear\.?|\[crossref\]|\[pubmed\]|\[google\s+scholar\]|doi:\s*10\.\S+|https?://\S+|arxiv:\S+|issn\s+\S+|mr\s+\d+|pmlr\.|ieee\.|acm\.|springer\.|mit\s+press\.|nist\.|emnlp\.|naacl\.|acl\.|cvpr\.|icml\.|iclr\.|neurips\.|linguistics\.|press\.|pp?\.\s*\d+[–\-]\d+\.?|pages\s+\d+[–\-]\d+\.?|\d+[–\-]\d+\.?)$",
+        )
+        .unwrap()
+    })
+}
+
+fn trailing_abbrev_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?:\b(?:et\s+al|Proc|Conf|Vol|No|pp|ed|eds|Int|Trans|Univ|Dept|Tech|Rep|Art|Fig|vs|e\.g|i\.e)|\b[A-Z])\.$")
+            .unwrap()
+    })
+}
+
+fn author_entry_start_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"^(?:\p{Lu}[\p{L}'’\-]+(?:\s+\p{Lu}[\p{L}'’\-]+)?,\s+(?:\p{Lu}\.|\p{Lu}\p{Ll})|\p{Lu}\s+\p{Lu}{2,}\s*,|(?:\p{Lu}\.\s*){1,3}\p{Lu}[\p{L}'’\-]{2,}|\p{Lu}[\p{L}'’\-]{1,18}\s+(?:\p{Lu}\.?\s+)?\p{Lu}[\p{L}'’\-]{2,}(?:,|;|\s+and\s+|\.\s*(?:18|19|20)\d{2})|\p{Lu}[A-Za-z0-9\- ]{2,35}\.\s*(?:18|19|20)\d{2}[a-z]?\.|[“"]\p{Lu})"#,
+        )
+        .unwrap()
+    })
 }
 
 fn quoted_title_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"["“]([^"”]{8,180})["”]"#).unwrap())
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?:"([^"]{6,200})"|“([^”]{6,200})”|‘‘([^’]{6,200})’’|``([^']{6,200})''|«([^»]{6,200})»)"#,
+        )
+        .unwrap()
+    })
 }
 
-fn after_year_paren_regex() -> &'static Regex {
+fn springer_colon_title_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\((?:19|20)\d{2}[a-z]?\)\.?\s+([^.\r\n]{8,180})\.").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?:\.:|et\s+al\.:)\s+([^.\r\n(]{6,200})(?:\.|\s*\((?:18|19|20)\d{2}\))").unwrap())
+}
+
+fn after_year_boundary_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?:(?:\((?:18|19|20)\d{2}[a-z]?\)|\[n\.d\.\])\.?\s+|[.,]\s+(?:18|19|20)\d{2}[a-z]?\.\s+)").unwrap()
+    })
+}
+
+fn url_token_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"https?://\S+").unwrap())
+}
+
+fn and_author_comma_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\band\s+(?:\p{Lu}\.?\s*){1,3}\p{Lu}[\p{L}'’\-]{2,}(?:\s+\p{Lu}[\p{L}'’\-]{2,})?,\s+").unwrap()
+    })
+}
+
+fn trailing_year_paren_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\s*\((?:18|19|20)\d{2}[a-z]?\)\s*$").unwrap())
+}
+
+fn small_caps_surname_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^([A-Z])\s+([A-Z]{2,})\s*,").unwrap())
 }
 
 fn bib_entry_start_regex() -> &'static Regex {

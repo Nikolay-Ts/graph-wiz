@@ -104,10 +104,15 @@ pub fn export_csv(path: &Path, graph: &KnowledgeGraph) -> Result<()> {
 }
 
 fn csv_escape(field: &str) -> String {
-    if field.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", field.replace('"', "\"\""))
+    // Guard against spreadsheet formula injection (CWE-1236)
+    let safe: std::borrow::Cow<'_, str> = match field.chars().next() {
+        Some('=' | '+' | '-' | '@' | '\t' | '\r') => std::borrow::Cow::Owned(format!("'{field}")),
+        _ => std::borrow::Cow::Borrowed(field),
+    };
+    if safe.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", safe.replace('"', "\"\""))
     } else {
-        field.to_string()
+        safe.into_owned()
     }
 }
 

@@ -477,9 +477,27 @@ fn hexagon_svg_points(cx: f32, cy: f32, r: f32) -> String {
 }
 
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        let cp = ch as u32;
+        // Strip illegal XML 1.0 control characters (keep TAB, LF, CR and valid Unicode scalars)
+        let valid_xml = ch == '\t'
+            || ch == '\n'
+            || ch == '\r'
+            || (0x20..=0xD7FF).contains(&cp)
+            || (0xE000..=0xFFFD).contains(&cp)
+            || (0x10000..=0x10FFFF).contains(&cp);
+        if !valid_xml {
+            continue;
+        }
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
