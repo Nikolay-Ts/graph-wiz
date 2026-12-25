@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GraphViz — Knowledge &amp; Citation Graph</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Top Navigation Bar -->
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <span class="brand-name">GraphViz</span>
+      </div>
+    </div>
+    <div class="topbar-stats" id="topbar-stats">Loading graph…</div>
+    <div class="topbar-actions">
+      <button class="btn btn-ghost" id="btn-shuffle" title="Generate a fresh distributed systems citation graph">
+        ↻ New Graph
+      </button>
+      <a class="btn btn-primary" href="#upload-studio">Upload Files ↓</a>
+    </div>
+  </header>
+
+  <!-- HERO: Full-Width Interactive Playground (Sidebar Collapsed by Default) -->
+  <main>
+    <section class="hero-stage sidebar-collapsed" id="graph-stage">
+      <!-- Left Collapsible Controls Sidebar -->
+      <aside class="sidebar" id="sidebar" aria-hidden="true">
+        <div class="sidebar-header">
+          <span class="sidebar-title">Controls</span>
+          <button class="btn-icon" id="btn-close-sidebar" title="Collapse toolbar">⟨</button>
+        </div>
+        <div class="sidebar-scroll">
+          <div class="panel-group">
+            <label class="field-label" for="input-focus">Focus researcher / paper (direct links)</label>
+            <div class="input-row">
+              <input id="input-focus" type="text" placeholder="e.g. Lamport, Raft, Spanner…" autocomplete="off" />
+              <button class="btn-icon" id="btn-clear-focus" title="Clear focus">✕</button>
+            </div>
+            <label class="check-row small">
+              <input type="checkbox" id="chk-direct-only" checked />
+              <span>Highlight direct links only</span>
+            </label>
+          </div>
+
+          <div class="panel-group">
+            <div class="group-title">Add Paper Live (DOI / URL)</div>
+            <div class="input-row">
+              <input id="input-quick-doi" type="text" placeholder="10.1145/… or https://arxiv.org/…" autocomplete="off" />
+              <button class="btn btn-sm btn-accent" id="btn-quick-add">Add</button>
+            </div>
+          </div>
+
+          <div class="panel-group">
+            <div class="group-title">Citation Depth</div>
+            <div class="slider-row">
+              <input type="range" id="rng-depth" min="1" max="4" step="1" value="1" />
+              <span class="val-pill" id="val-depth">1</span>
+            </div>
+            <div class="hint-text">Depth 2–4 streams sources of sources one by one.</div>
+          </div>
+
+          <div class="panel-group">
+            <div class="group-title">Display &amp; Knowledge Bubbles</div>
+            <label class="check-row"><input type="checkbox" id="chk-bubbles" checked /> <span>Cluster background bubbles</span></label>
+            <label class="check-row"><input type="checkbox" id="chk-labels" checked /> <span>Show node labels</span></label>
+            <label class="check-row"><input type="checkbox" id="chk-arrows" checked /> <span>Show directional arrows</span></label>
+            <label class="check-row"><input type="checkbox" id="chk-organic" checked /> <span>Organic motion (live organisms)</span></label>
+            <label class="check-row"><input type="checkbox" id="chk-orphans" checked /> <span>Include orphan notes</span></label>
+            <label class="check-row"><input type="checkbox" id="chk-pdf-src" checked /> <span>Include PDF wrapper sources</span></label>
+            <div class="select-row">
+              <span>Color by</span>
+              <select id="sel-color">
+                <option value="cluster" selected>Cluster &amp; Connections</option>
+                <option value="degree">Connection Count</option>
+                <option value="kind">Document / Source Kind</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="panel-group">
+            <div class="group-title">Layout &amp; Movement</div>
+            <div class="slider-block">
+              <div class="slider-head"><span>Spread</span><span id="val-spread">1.00</span></div>
+              <input type="range" id="rng-spread" min="0.4" max="3.0" step="0.05" value="1.0" />
+            </div>
+            <div class="slider-block">
+              <div class="slider-head"><span>Looseness</span><span id="val-looseness">1.35</span></div>
+              <input type="range" id="rng-looseness" min="0.4" max="3.0" step="0.05" value="1.35" />
+            </div>
+            <div class="slider-block">
+              <div class="slider-head"><span>Cluster pull</span><span id="val-cluster">1.00</span></div>
+              <input type="range" id="rng-cluster" min="0.0" max="2.5" step="0.05" value="1.0" />
+            </div>
+            <div class="slider-block">
+              <div class="slider-head"><span>Min citations / source</span><span id="val-min-cite">1</span></div>
+              <input type="range" id="rng-min-cite" min="1" max="5" step="1" value="1" />
+            </div>
+          </div>
+
+          <div class="panel-group">
+            <div class="group-title">Actions &amp; Export</div>
+            <div class="btn-grid">
+              <button class="btn btn-sm" id="btn-fit">Fit View</button>
+              <button class="btn btn-sm" id="btn-reheat">Re-heat</button>
+              <button class="btn btn-sm" id="btn-zoom-in">Zoom +</button>
+              <button class="btn btn-sm" id="btn-zoom-out">Zoom −</button>
+              <button class="btn btn-sm btn-accent" id="btn-export-png">Export PNG</button>
+              <button class="btn btn-sm btn-accent" id="btn-export-svg">Export SVG</button>
+              <button class="btn btn-sm btn-emerald full-span" id="btn-export-csv">Export CSV (Papers &amp; Citations)</button>
+            </div>
+          </div>
+
+          <div class="panel-group">
+            <div class="group-title">Knowledge Clusters</div>
+            <div id="cluster-list" class="cluster-list"></div>
+          </div>
+
+          <div class="panel-group" id="inspector-group" hidden>
+            <div class="group-title">Selected Node</div>
+            <div id="inspector-body" class="inspector-body"></div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Interactive Graph Canvas -->
+      <div class="canvas-wrap" id="canvas-wrap">
+        <canvas id="graph-canvas"></canvas>
+
+        <!-- Floating Options Button Inside Canvas -->
+        <button
+          type="button"
+          class="canvas-options-btn"
+          id="btn-toggle-sidebar"
+          title="Toggle graph options"
+          aria-expanded="false"
+        >
+          <span class="options-icon" id="options-btn-icon">☰</span>
+          <span id="options-btn-label">Options</span>
+        </button>
+
+        <!-- Centered Search & Document / Paper / DOI / URL Bar -->
+        <div class="center-search-shell" id="center-search-shell">
+          <form class="center-search-bar" id="center-search-form" autocomplete="off">
+            <input type="file" id="center-file-input" multiple accept=".md,.markdown,.bib,.pdf" hidden />
+            <button type="button" class="center-upload-btn" id="btn-center-upload" title="Upload PDF, Markdown, or BibTeX files">
+              📎 PDF / MD
+            </button>
+            <input
+              type="text"
+              id="center-search-input"
+              placeholder="Search paper title, researcher, or paste a DOI / URL…"
+            />
+            <button type="button" class="center-clear-btn" id="btn-center-clear" title="Clear" hidden>✕</button>
+            <button type="submit" class="btn btn-primary center-submit-btn">Search</button>
+          </form>
+        </div>
+
+        <!-- Floating Canvas Legend -->
+        <div class="canvas-legend" id="canvas-legend">
+          <span><i class="dot dot-paper"></i> Paper / Note</span>
+          <span><i class="dot dot-source"></i> Common Source</span>
+          <span><i class="dot dot-url"></i> URL</span>
+          <span class="legend-sep">•</span>
+          <span class="legend-hint">Drag nodes • Pinch/Scroll zoom • Double-click to open DOI</span>
+        </div>
+
+        <!-- Centered Loading Screen / Turning Spinner Overlay -->
+        <div class="loading-overlay" id="loading-overlay" hidden>
+          <div class="loading-card">
+            <div class="spinner"></div>
+            <div class="loading-title" id="loading-title">Loading knowledge graph…</div>
+            <div class="loading-sub" id="loading-sub">Fetching papers and citations concurrently</div>
+            <button class="btn btn-sm btn-ghost" id="btn-cancel-load" hidden>Cancel</button>
+          </div>
+        </div>
+
+        <!-- Hover Tooltip -->
+        <div class="hover-tooltip" id="hover-tooltip" hidden></div>
+
+        <!-- Bottom-Right Dismissible Error Toasts -->
+        <div class="toast-stack" id="toast-stack"></div>
+      </div>
+    </section>
+
+    <!-- UPLOAD & INPUT STUDIO UNDERNEATH THE HERO GRAPH -->
+    <section class="upload-studio" id="upload-studio">
+      <div class="studio-inner">
+        <div class="studio-header">
+          <div>
+            <h2>Upload Documents, Papers, DOIs &amp; URLs</h2>
+            <p>
+              Drop Markdown notes, BibTeX bibliographies, or PDF research papers — or paste DOIs and
+              paper URLs below. Remote papers and citation networks stream in concurrently as they resolve.
+            </p>
+          </div>
+          <div class="studio-mode-switch">
+            <button class="mode-pill active" data-mode="research" id="mode-research">Research Papers</button>
+            <button class="mode-pill" data-mode="obsidian" id="mode-obsidian">Markdown Notes</button>
+          </div>
+        </div>
+
+        <div class="studio-grid">
+          <!-- File Dropzone -->
+          <div class="studio-card">
+            <h3>1. Upload Documents &amp; Papers</h3>
+            <div class="dropzone" id="dropzone">
+              <input type="file" id="file-input" multiple accept=".md,.markdown,.bib,.pdf" hidden />
+              <div class="dropzone-icon">⬆</div>
+              <div class="dropzone-title">Drop <code>.pdf</code>, <code>.md</code>, or <code>.bib</code> files here</div>
+              <div class="dropzone-sub">or <button type="button" class="link-btn" id="btn-browse">browse files</button> from your computer</div>
+            </div>
+            <div class="file-chips" id="file-chips"></div>
+          </div>
+
+          <!-- DOIs & URLs Input -->
+          <div class="studio-card">
+            <h3>2. Paste DOIs or Paper URLs</h3>
+            <textarea
+              id="textarea-refs"
+              rows="6"
+              placeholder="One DOI or URL per line, e.g.&#10;10.1145/3293611.3331591&#10;https://arxiv.org/abs/1706.03762&#10;https://doi.org/10.1145/2491245"
+            ></textarea>
+            <div class="preset-row">
+              <span class="hint-text">Quick fill:</span>
+              <button type="button" class="btn btn-xs" id="btn-preset-dist">Distributed Systems DOIs</button>
+              <button type="button" class="btn btn-xs" id="btn-preset-ml">Transformer arXiv URLs</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="studio-footer">
+          <div class="studio-opts">
+            <label class="check-row"><input type="checkbox" id="studio-bubbles" checked /> <span>Cluster background bubbles</span></label>
+            <label class="check-row"><input type="checkbox" id="studio-no-orphans" /> <span>Hide orphans</span></label>
+            <label class="check-row"><input type="checkbox" id="studio-no-pdf" /> <span>Exclude #source PDF wrappers</span></label>
+            <label class="inline-num">
+              <span>Citation depth</span>
+              <select id="studio-depth">
+                <option value="1" selected>1 (Direct sources)</option>
+                <option value="2">2 (Sources of sources)</option>
+                <option value="3">3 (Deep network)</option>
+              </select>
+            </label>
+          </div>
+          <div class="studio-cta">
+            <button class="btn btn-ghost" id="btn-reset-sample">Explore Random Graph</button>
+            <button class="btn btn-primary btn-lg" id="btn-build-graph">Build Interactive Graph ↑</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Optional PDF.js for rich client-side PDF text extraction (graceful offline fallback built into app.js) -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.2.67/pdf.min.mjs" type="module"></script>
+  <script src="app.js" type="module"></script>
+</body>
+</html>

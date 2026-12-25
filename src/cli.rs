@@ -1,0 +1,95 @@
+use clap::Parser;
+use obsidian_graph_viz::types::ColorMode;
+use std::path::PathBuf;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "graph-viz",
+    version,
+    about = "Scan Obsidian Markdown files, cluster connected notes into knowledge bubbles, export SVG/JSON graphs, or explore them in a live window."
+)]
+pub struct Cli {
+    /// Markdown files, directories, and (in --research mode) PDFs, BibTeX files, paper URLs, or DOIs
+    #[arg(value_name = "PATH_OR_REF")]
+    pub inputs: Vec<PathBuf>,
+
+    /// Additional directory to recursively scan for Markdown files (can be repeated)
+    #[arg(short = 'd', long = "dir", value_name = "DIR")]
+    pub dirs: Vec<PathBuf>,
+
+    /// Exclude orphan notes (notes with no remaining connections)
+    #[arg(long = "no-orphans")]
+    pub no_orphans: bool,
+
+    /// Include pasted-in images and image attachments (ignored by default)
+    #[arg(long = "include-images")]
+    pub include_images: bool,
+
+    /// Exclude pasted-in images and image attachments (default behavior)
+    #[arg(long = "no-images", hide = true)]
+    pub no_images: bool,
+
+    /// Exclude external HTTP/HTTPS URL links
+    #[arg(long = "no-urls")]
+    pub no_urls: bool,
+
+    /// Exclude unresolved wikilinks pointing to notes outside the scanned files
+    #[arg(long = "no-unresolved")]
+    pub no_unresolved: bool,
+
+    /// Exclude PDF source notes (Markdown files tagged #source containing a ![[...]] embed)
+    #[arg(long = "no-pdf-source")]
+    pub no_pdf_source: bool,
+
+    /// Research paper & publication mode: accepts .pdf, .md, and .bib papers, links them through common sources (DOIs, arXiv, citations, bibliography), and focuses clustering & tags on research topics
+    #[arg(short = 'r', long = "research")]
+    pub research: bool,
+
+    /// (Research mode) Paper URL or DOI to fetch and include (can be repeated; also accepted as positional arguments)
+    #[arg(long = "paper-url", alias = "doi", alias = "url", value_name = "URL_OR_DOI")]
+    pub paper_urls: Vec<String>,
+
+    /// (Research mode) Minimum number of papers citing an external source to display it (0 = auto: 2+ shared sources when available, else 1)
+    #[arg(long = "min-citations", default_value_t = 0)]
+    pub min_citations: usize,
+
+    /// Controls how spread out the graph layout is (default: 1.0, e.g. 0.5 = compact, 2.5 = wide)
+    #[arg(short = 's', long = "spread", default_value_t = 1.0)]
+    pub spread: f32,
+
+    /// Strength of clustering forces pulling densely connected notes into visible bubbles (default: 1.0)
+    #[arg(long = "cluster-strength", default_value_t = 1.0)]
+    pub cluster_strength: f32,
+
+    /// Draw a translucent background bubble around each cluster labeled with its most common #tag
+    #[arg(short = 'b', long = "cluster-bubbles")]
+    pub cluster_bubbles: bool,
+
+    /// Launch a live interactive desktop window to tweak all settings in real time
+    #[arg(short = 'l', long = "live")]
+    pub live: bool,
+
+    /// Coloring strategy for nodes and edges
+    #[arg(long = "color-mode", value_enum, default_value_t = ColorMode::Cluster)]
+    pub color_mode: ColorMode,
+
+    /// Output file path for static export (.svg or .json)
+    #[arg(short = 'o', long = "output", default_value = "graph.svg")]
+    pub output: PathBuf,
+
+    /// Number of layout simulation iterations for static export
+    #[arg(long = "iterations", default_value_t = 550)]
+    pub iterations: usize,
+
+    /// Canvas width in pixels for SVG export
+    #[arg(long = "width", default_value_t = 1800.0)]
+    pub width: f32,
+
+    /// Canvas height in pixels for SVG export
+    #[arg(long = "height", default_value_t = 1200.0)]
+    pub height: f32,
+
+    /// Show file/node names in static image export (hidden by default in image mode)
+    #[arg(long = "labels")]
+    pub labels: bool,
+}

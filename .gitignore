@@ -1,0 +1,18 @@
+# Rust / Cargo build outputs
+/target/
+
+# GitHub Pages / local staging output
+/dist/
+
+# Compiled WASM binary (built automatically by GitHub Actions on push)
+web/graph_viz_web.wasm
+
+# Generated local graph exports
+/graph.svg
+/graph.json
+/graph.csv
+*.png
+
+# OS / editor noise
+.DS_Store
+Thumbs.db

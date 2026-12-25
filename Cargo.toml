@@ -1,0 +1,44 @@
+[workspace]
+members = [".", "web-app"]
+
+[package]
+name = "obsidian-graph-viz"
+version = "0.1.0"
+edition = "2024"
+description = "CLI tool and WASM web app to scan Obsidian Markdown vaults and research papers, cluster into knowledge bubbles, export SVG/CSV/JSON, and explore interactively."
+
+[lib]
+name = "obsidian_graph_viz"
+path = "src/lib.rs"
+
+[[bin]]
+name = "graph-viz"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+cli = [
+  "dep:clap",
+  "dep:walkdir",
+  "dep:eframe",
+  "dep:raw-window-handle",
+  "dep:wayland-backend",
+  "dep:wayland-client",
+  "dep:wayland-protocols",
+]
+
+[dependencies]
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+clap = { version = "4", features = ["derive"], optional = true }
+walkdir = { version = "2", optional = true }
+eframe = { version = "0.31", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+raw-window-handle = { version = "0.6", optional = true }
+wayland-backend = { version = "0.3", features = ["client_system"], optional = true }
+wayland-client = { version = "0.31", features = ["system"], optional = true }
+wayland-protocols = { version = "0.32", features = ["client", "unstable"], optional = true }
