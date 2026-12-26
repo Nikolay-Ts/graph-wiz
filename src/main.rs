@@ -6,13 +6,22 @@ mod wayland_pinch;
 use anyhow::Result;
 use clap::Parser;
 use cli::Cli;
-use obsidian_graph_viz::{csv_export, graph, layout, parser, research, svg_export};
+use obsidian_graph_viz::{bib_export, csv_export, graph, layout, parser, research, state_io, svg_export};
 use graph::{FilterConfig, RawVault};
 use layout::{ForceLayout, LayoutParams};
 use svg_export::ExportOptions;
 
 fn main() -> Result<()> {
     let args = Cli::parse();
+
+    let wants_bib = args.bib.is_some()
+        || args.export_state.is_some()
+        || args
+            .output
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("bib"))
+            .unwrap_or(false);
 
     let (mut parsed_notes, remote_refs, root) = if args.research {
         let (files, remote_refs, root) =
@@ -29,7 +38,14 @@ fn main() -> Result<()> {
         let (files, root) = parser::collect_markdown_files(&args.inputs, &args.dirs)?;
         let mut notes = Vec::with_capacity(files.len());
         for file in &files {
-            match parser::parse_markdown_document(file, &root) {
+            // When --bib is requested on Markdown notes, also parse DOIs, arXiv IDs,
+            // YAML metadata, @citekeys, and ## References while preserving all Obsidian links!
+            let res = if wants_bib {
+                research::parse_research_markdown(file, &root)
+            } else {
+                parser::parse_markdown_document(file, &root)
+            };
+            match res {
                 Ok(note) => notes.push(note),
                 Err(err) => eprintln!("Warning: {err:#}"),
             }
@@ -45,6 +61,7 @@ fn main() -> Result<()> {
         include_pdf_sources: !args.no_pdf_source,
         research_mode: args.research,
         min_shared_citations: args.min_citations,
+        max_sources_per_paper: args.max_sources,
     };
     let layout_params = LayoutParams {
         spread: args.spread.clamp(0.15, 6.0),
@@ -84,8 +101,50 @@ fn main() -> Result<()> {
     let vault = RawVault::new(parsed_notes, root);
 
     let graph = vault.build_graph(&filter);
+
+    // If --bib was passed, export all referenced sources (with min_shared_citations = 1 so no
+    // referenced source is silently dropped) to the requested .bib file.
+    if let Some(ref bib_path) = args.bib {
+        let mut bib_filter = filter.clone();
+        bib_filter.min_shared_citations = 1;
+        bib_filter.max_sources_per_paper = 0;
+        let bib_graph = vault.build_graph(&bib_filter);
+        let count = bib_export::export_bibtex(bib_path, &bib_graph)?;
+        println!(
+            "Exported {} BibTeX reference(s) to {}",
+            count,
+            bib_path.display()
+        );
+        // If user only passed --bib without overriding the default -o graph.svg, exit cleanly
+        if args.output == std::path::Path::new("graph.svg") {
+            return Ok(());
+        }
+    }
+
     let mut layout = ForceLayout::new(&graph, &layout_params);
     layout.run_iterations(&graph, &layout_params, args.iterations);
+
+    if let Some(ref state_path) = args.export_state {
+        let count = state_io::export_state_json(
+            state_path,
+            &vault,
+            &graph,
+            &layout.positions,
+            &filter,
+            &layout_params,
+            args.cluster_bubbles,
+            args.color_mode,
+        )?;
+        println!(
+            "Exported lossless graph state ({count} notes, {} visible nodes, {} edges) to {}",
+            graph.stats.visible_nodes,
+            graph.stats.visible_edges,
+            state_path.display()
+        );
+        if args.output == std::path::Path::new("graph.svg") {
+            return Ok(());
+        }
+    }
 
     let ext = args
         .output
@@ -98,6 +157,18 @@ fn main() -> Result<()> {
         svg_export::export_json(&args.output, &graph, &layout.positions)?;
     } else if ext == "csv" {
         csv_export::export_csv(&args.output, &graph)?;
+    } else if ext == "bib" {
+        let mut bib_filter = filter.clone();
+        bib_filter.min_shared_citations = 1;
+        bib_filter.max_sources_per_paper = 0;
+        let bib_graph = vault.build_graph(&bib_filter);
+        let count = bib_export::export_bibtex(&args.output, &bib_graph)?;
+        println!(
+            "Exported {} BibTeX reference(s) to {}",
+            count,
+            args.output.display()
+        );
+        return Ok(());
     } else {
         let export_opts = ExportOptions {
             width: args.width,

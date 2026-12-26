@@ -33,6 +33,8 @@ pub struct FilterConfig {
     pub research_mode: bool,
     /// Minimum number of papers citing an external source node to keep it (0 = auto: 2 when shared sources exist, else 1)
     pub min_shared_citations: usize,
+    /// Maximum external cited sources kept per paper in research mode, strictly prioritizing shared sources cited by more papers (0 = unlimited, default = 10)
+    pub max_sources_per_paper: usize,
 }
 
 impl Default for FilterConfig {
@@ -45,6 +47,7 @@ impl Default for FilterConfig {
             include_pdf_sources: true,
             research_mode: false,
             min_shared_citations: 0,
+            max_sources_per_paper: 10,
         }
     }
 }
@@ -60,6 +63,8 @@ pub struct GraphNode {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_url: Option<String>,
     pub kind: NodeKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
     pub authors: Vec<String>,
     pub tags: Vec<String>,
     pub cluster_id: usize,
@@ -276,6 +281,7 @@ impl RawVault {
                 file_path,
                 target_url: note.url.clone(),
                 kind: NodeKind::Note,
+                aliases: note.aliases.clone(),
                 authors: note.authors.clone(),
                 tags: note.tags.clone(),
                 cluster_id: 0,
@@ -587,6 +593,122 @@ impl RawVault {
                 nodes = kept_nodes;
                 edges = kept_edges;
             }
+
+            // Cap external parsed Citation sources per paper (default 10), strictly prioritizing
+            // shared sources cited by more distinct papers so shared foundations always surface first!
+            if filter.max_sources_per_paper > 0 {
+                let cap = filter.max_sources_per_paper;
+                let n_len = nodes.len();
+                let mut distinct_citers: Vec<HashSet<usize>> = vec![HashSet::new(); n_len];
+                for edge in &edges {
+                    if edge.source < n_len && edge.target < n_len {
+                        if nodes[edge.source].kind == NodeKind::Note
+                            && nodes[edge.target].kind == NodeKind::Citation
+                        {
+                            distinct_citers[edge.target].insert(edge.source);
+                        }
+                        if edge.bidirectional
+                            && nodes[edge.target].kind == NodeKind::Note
+                            && nodes[edge.source].kind == NodeKind::Citation
+                        {
+                            distinct_citers[edge.source].insert(edge.target);
+                        }
+                    }
+                }
+
+                // Collect outgoing Citation edge indices per Note paper
+                let mut paper_cite_edges: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_len];
+                for (e_idx, edge) in edges.iter().enumerate() {
+                    if edge.source < n_len
+                        && edge.target < n_len
+                        && nodes[edge.source].kind == NodeKind::Note
+                        && nodes[edge.target].kind == NodeKind::Citation
+                    {
+                        paper_cite_edges[edge.source].push((e_idx, edge.target));
+                    }
+                }
+
+                let mut dropped_edge = vec![false; edges.len()];
+                let mut any_dropped = false;
+                for list in &mut paper_cite_edges {
+                    if list.len() <= cap {
+                        continue;
+                    }
+                    // Highest distinct-paper share count first, then edge weight, then deterministic key
+                    list.sort_by(|&(ea, ta), &(eb, tb)| {
+                        distinct_citers[tb]
+                            .len()
+                            .cmp(&distinct_citers[ta].len())
+                            .then_with(|| {
+                                edges[eb]
+                                    .weight
+                                    .partial_cmp(&edges[ea].weight)
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                            .then_with(|| nodes[ta].key.cmp(&nodes[tb].key))
+                    });
+                    for &(e_idx, _) in &list[cap..] {
+                        dropped_edge[e_idx] = true;
+                        any_dropped = true;
+                    }
+                }
+
+                if any_dropped {
+                    let mut surviving_cite_in = vec![0usize; n_len];
+                    for (e_idx, edge) in edges.iter().enumerate() {
+                        if !dropped_edge[e_idx] {
+                            surviving_cite_in[edge.target] += 1;
+                            if edge.bidirectional {
+                                surviving_cite_in[edge.source] += 1;
+                            }
+                        }
+                    }
+
+                    let mut old_to_new: Vec<Option<usize>> = vec![None; n_len];
+                    let mut kept_nodes = Vec::with_capacity(n_len);
+                    for node in nodes.into_iter() {
+                        if node.kind == NodeKind::Citation && surviving_cite_in[node.id] == 0 {
+                            stats.hidden_citations += 1;
+                        } else {
+                            let new_id = kept_nodes.len();
+                            old_to_new[node.id] = Some(new_id);
+                            let mut updated = node;
+                            updated.id = new_id;
+                            updated.in_degree = 0;
+                            updated.out_degree = 0;
+                            updated.degree = 0;
+                            kept_nodes.push(updated);
+                        }
+                    }
+
+                    let mut kept_edges = Vec::with_capacity(edges.len());
+                    for (e_idx, mut edge) in edges.into_iter().enumerate() {
+                        if dropped_edge[e_idx] {
+                            continue;
+                        }
+                        if let (Some(ns), Some(nt)) =
+                            (old_to_new[edge.source], old_to_new[edge.target])
+                        {
+                            edge.source = ns;
+                            edge.target = nt;
+                            kept_nodes[ns].out_degree += 1;
+                            kept_nodes[nt].in_degree += 1;
+                            if edge.bidirectional {
+                                kept_nodes[nt].out_degree += 1;
+                                kept_nodes[ns].in_degree += 1;
+                            }
+                            kept_edges.push(edge);
+                        }
+                    }
+
+                    for node in &mut kept_nodes {
+                        node.degree = node.in_degree + node.out_degree;
+                    }
+
+                    nodes = kept_nodes;
+                    edges = kept_edges;
+                }
+            }
         }
 
         // Filter orphans if requested (after image/url/unresolved/citation filters have been applied)
@@ -700,6 +822,7 @@ fn get_or_insert_virtual_node(
         file_path,
         target_url,
         kind,
+        aliases: Vec::new(),
         authors: Vec::new(),
         tags: Vec::new(),
         cluster_id: 0,
@@ -851,6 +974,7 @@ mod tests {
             include_pdf_sources: true,
             research_mode: false,
             min_shared_citations: 0,
+            max_sources_per_paper: 10,
         });
         assert_eq!(strict.stats.visible_notes, 2);
         assert_eq!(strict.stats.visible_images, 0);
@@ -906,5 +1030,74 @@ mod tests {
         assert!(no_pdf.nodes.iter().any(|n| n.label == "PaperNotes"));
         assert!(!no_pdf.nodes.iter().any(|n| n.label == "PaperPDF"));
         assert!(!no_pdf.nodes.iter().any(|n| n.label.contains("Attention")));
+    }
+
+    #[test]
+    fn caps_sources_per_paper_at_10_strictly_prioritizing_shared_sources() {
+        use crate::parser::{ParsedNote, RawLink, RawLinkKind};
+
+        let make_link = |id: &str| RawLink {
+            target: format!("doi:10.1000/{id}"),
+            display: Some(format!("Source {id}")),
+            kind: RawLinkKind::Citation,
+        };
+
+        // 2 sources shared by all 3 papers, 5 shared by P1+P2, plus 12 unique sources per paper
+        let shared3 = ["s3_a", "s3_b"];
+        let shared2 = ["s2_1", "s2_2", "s2_3", "s2_4", "s2_5"];
+
+        let mut links_p1: Vec<RawLink> = shared3.iter().chain(shared2.iter()).map(|s| make_link(s)).collect();
+        let mut links_p2: Vec<RawLink> = shared3.iter().chain(shared2.iter()).map(|s| make_link(s)).collect();
+        let mut links_p3: Vec<RawLink> = shared3.iter().map(|s| make_link(s)).collect();
+
+        for i in 0..12 {
+            links_p1.push(make_link(&format!("u1_{i:02}")));
+            links_p2.push(make_link(&format!("u2_{i:02}")));
+            links_p3.push(make_link(&format!("u3_{i:02}")));
+        }
+
+        let mk_note = |name: &str, links: Vec<RawLink>| ParsedNote {
+            path: PathBuf::new(),
+            rel_path: format!("{name}.md"),
+            title: name.into(),
+            aliases: vec![],
+            authors: vec![],
+            tags: vec![],
+            links,
+            url: None,
+        };
+
+        let vault = RawVault::new(
+            vec![
+                mk_note("Paper1", links_p1),
+                mk_note("Paper2", links_p2),
+                mk_note("Paper3", links_p3),
+            ],
+            PathBuf::from("."),
+        );
+
+        let graph = vault.build_graph(&FilterConfig {
+            research_mode: true,
+            min_shared_citations: 1,
+            max_sources_per_paper: 10,
+            ..FilterConfig::default()
+        });
+
+        // Every paper has at most 10 outgoing citation edges
+        for node in graph.nodes.iter().filter(|n| n.kind == NodeKind::Note) {
+            assert_eq!(node.out_degree, 10, "paper {} should be capped at 10 sources", node.label);
+        }
+
+        let visible_keys: HashSet<&str> = graph.nodes.iter().map(|n| n.key.as_str()).collect();
+        // All 2 three-way shared sources AND all 5 two-way shared sources MUST be prioritized & kept!
+        for s in shared3.iter().chain(shared2.iter()) {
+            let expected = format!("cite:doi:10.1000/{s}");
+            assert!(
+                visible_keys.contains(expected.as_str()),
+                "shared source {expected} must be prioritized and kept"
+            );
+        }
+        // Total visible citations = 2 (shared by 3) + 5 (shared by 2) + 3 (p1 unique) + 3 (p2 unique) + 8 (p3 unique) = 21
+        assert_eq!(graph.stats.visible_citations, 21);
     }
 }

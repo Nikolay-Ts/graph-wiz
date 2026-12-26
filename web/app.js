@@ -29,11 +29,6 @@ class WasmGraphClient {
     return decoder.decode(new Uint8Array(this.memory.buffer, ptr, len));
   }
 
-  initDemo(seed) {
-    const safe = BigInt(Math.max(1, Math.floor(Math.abs(Number(seed) || 1))));
-    this.exports.init_demo(safe);
-  }
-
   clearVault(researchMode) {
     this.exports.clear_vault(researchMode ? 1 : 0);
   }
@@ -127,6 +122,52 @@ class WasmGraphClient {
   exportCsv() {
     this.exports.export_csv();
     return this._readLastStr();
+  }
+
+  getBibtexEntries() {
+    this.exports.get_bibtex_entries_json();
+    return JSON.parse(this._readLastStr() || "[]");
+  }
+
+  exportBibtex(selectedKeys = null) {
+    const json = selectedKeys ? JSON.stringify(Array.from(selectedKeys)) : "";
+    const [jp, jl] = this._writeStr(json);
+    try {
+      this.exports.export_bibtex_json(jp, jl);
+      return this._readLastStr();
+    } finally {
+      this._freeStr(jp, jl);
+    }
+  }
+
+  exportObsidianMd(selectedKeys = null) {
+    const json = selectedKeys ? JSON.stringify(Array.from(selectedKeys)) : "";
+    const [jp, jl] = this._writeStr(json);
+    try {
+      this.exports.export_obsidian_md_json(jp, jl);
+      return this._readLastStr();
+    } finally {
+      this._freeStr(jp, jl);
+    }
+  }
+
+  exportState() {
+    this.exports.export_state_json();
+    return this._readLastStr();
+  }
+
+  importState(jsonStr) {
+    const [jp, jl] = this._writeStr(jsonStr);
+    try {
+      const ok = this.exports.import_state_json(jp, jl);
+      const msg = this._readLastStr();
+      if (ok === 0) {
+        return { ok: false, error: msg || "Invalid JSON state file." };
+      }
+      return { ok: true, config: JSON.parse(msg || "{}") };
+    } finally {
+      this._freeStr(jp, jl);
+    }
   }
 }
 
@@ -313,10 +354,10 @@ async function convertWorkToPaperPayload(work, rawRef, signal, resolveRefTitles 
         const rTitle = rw.title || rid;
         const display =
           surname && rw.publication_year
-            ? `${surname} (${rw.publication_year}): ${truncateText(rTitle, 28)}`
+            ? `${surname} (${rw.publication_year}): ${truncateText(rTitle, 140)}`
             : rw.publication_year
-              ? `(${rw.publication_year}) ${truncateText(rTitle, 32)}`
-              : truncateText(rTitle, 36);
+              ? `(${rw.publication_year}) ${truncateText(rTitle, 140)}`
+              : truncateText(rTitle, 150);
         links.push({ target, display });
       }
     } catch {
@@ -327,8 +368,8 @@ async function convertWorkToPaperPayload(work, rawRef, signal, resolveRefTitles 
   }
 
   const displayTitle = work.publication_year
-    ? `${truncateText(rawTitle, 52)} (${work.publication_year})`
-    : truncateText(rawTitle, 58);
+    ? `${truncateText(rawTitle, 150)} (${work.publication_year})`
+    : truncateText(rawTitle, 160);
 
   return {
     id: oaId,
@@ -380,18 +421,6 @@ const state = {
   needsFit: true,
   organicTime: 0,
 
-  // 2D <-> 3D camera & depth-layer state
-  is3D: false,
-  dimBlend: 0, // Smoothly morphs 0 (flat 2D) <-> 1 (depth-layered 3D)
-  camYaw: 0,
-  camPitch: 0,
-  targetYaw: 0.42,
-  targetPitch: 0.94,
-  camYawVel: 0,
-  camPitchVel: 0,
-  isOrbiting: false,
-  layerSpacing: 190,
-
   showLabels: true,
   showArrows: true,
   organicMotion: true,
@@ -400,7 +429,9 @@ const state = {
   highlightedClusterLabel: null,
 
   hoveredNodeKey: null,
-  selectedNodeKey: null,
+  selectedNodeKeys: new Set(),
+  multiSelectMode: false,
+  pointerDownMulti: false,
   draggingNodeKey: null,
   dragCandidateKey: null,
   dragActivated: false,
@@ -413,8 +444,16 @@ const state = {
 
   pendingFiles: [],
   promptFiles: [],
+  addModalFiles: [],
+  bibEntries: [],
+  bibScopeKeys: null,
+  bibSelectedKeys: new Set(),
+  bibScope: "all",
+  bibFormat: "bib",
+  bibFilterKind: "all",
+  bibSearchQuery: "",
   studioMode: "research",
-  isSampleGraph: true,
+  isDefaultVault: true,
   activeAbort: null,
   loadGen: 0,
   seededWorks: new Map(), // oaId -> OpenAlex work for depth expansion
@@ -428,6 +467,7 @@ const els = {
   inspectorGroup: document.getElementById("inspector-group"),
   inspectorBody: document.getElementById("inspector-body"),
   floatingInspector: document.getElementById("floating-inspector"),
+  floatingInspectorBadge: document.getElementById("floating-inspector-badge"),
   floatingInspectorBody: document.getElementById("floating-inspector-body"),
   btnClearSelection: document.getElementById("btn-clear-selection"),
   tooltip: document.getElementById("hover-tooltip"),
@@ -445,13 +485,6 @@ const els = {
   rngDepth: document.getElementById("rng-depth"),
   valDepth: document.getElementById("val-depth"),
 
-  chk3d: document.getElementById("chk-3d"),
-  btnDim2d: document.getElementById("btn-dim-2d"),
-  btnDim3d: document.getElementById("btn-dim-3d"),
-  orbitHint: document.getElementById("orbit-hint"),
-  rngLayerSpacing: document.getElementById("rng-layer-spacing"),
-  valLayerSpacing: document.getElementById("val-layer-spacing"),
-
   chkBubbles: document.getElementById("chk-bubbles"),
   chkLabels: document.getElementById("chk-labels"),
   chkArrows: document.getElementById("chk-arrows"),
@@ -468,15 +501,20 @@ const els = {
   valCluster: document.getElementById("val-cluster"),
   rngMinCite: document.getElementById("rng-min-cite"),
   valMinCite: document.getElementById("val-min-cite"),
+  rngMaxSources: document.getElementById("rng-max-sources"),
+  valMaxSources: document.getElementById("val-max-sources"),
+  canvasLegend: document.getElementById("canvas-legend"),
 
-  btnShuffle: document.getElementById("btn-shuffle"),
   btnFit: document.getElementById("btn-fit"),
   btnReheat: document.getElementById("btn-reheat"),
   btnZoomIn: document.getElementById("btn-zoom-in"),
   btnZoomOut: document.getElementById("btn-zoom-out"),
   btnExportPng: document.getElementById("btn-export-png"),
   btnExportSvg: document.getElementById("btn-export-svg"),
-  btnExportCsv: document.getElementById("btn-export-csv"),
+  btnExportState: document.getElementById("btn-export-state"),
+  btnImportState: document.getElementById("btn-import-state"),
+  stateImportInput: document.getElementById("state-import-input"),
+  btnExportCitationsSidebar: document.getElementById("btn-export-citations-sidebar"),
 
   dropzone: document.getElementById("dropzone"),
   fileInput: document.getElementById("file-input"),
@@ -493,13 +531,14 @@ const els = {
   studioNoOrphans: document.getElementById("studio-no-orphans"),
   studioNoPdf: document.getElementById("studio-no-pdf"),
   studioDepth: document.getElementById("studio-depth"),
-  btnResetSample: document.getElementById("btn-reset-sample"),
   btnBuildGraph: document.getElementById("btn-build-graph"),
 
   graphStage: document.getElementById("graph-stage"),
   sidebar: document.getElementById("sidebar"),
   btnToggleSidebar: document.getElementById("btn-toggle-sidebar"),
   btnCloseSidebar: document.getElementById("btn-close-sidebar"),
+  btnMultiSelect: document.getElementById("btn-multi-select"),
+  multiSelectLabel: document.getElementById("multi-select-label"),
 
   centerSearchForm: document.getElementById("center-search-form"),
   centerSearchInput: document.getElementById("center-search-input"),
@@ -509,17 +548,49 @@ const els = {
   btnCenterUpload: document.getElementById("btn-center-upload"),
   btnCenterFolder: document.getElementById("btn-center-folder"),
   btnCenterClear: document.getElementById("btn-center-clear"),
+
+  btnOpenBibtex: document.getElementById("btn-open-bibtex"),
+  btnOpenAddModal: document.getElementById("btn-open-add-modal"),
+  bibtexModal: document.getElementById("bibtex-modal"),
+  btnCloseBibtex: document.getElementById("btn-close-bibtex"),
+  bibSelectedCount: document.getElementById("bib-selected-count"),
+  bibScopePills: document.getElementById("bib-scope-pills"),
+  bibFormatPills: document.getElementById("bib-format-pills"),
+  bibSearchInput: document.getElementById("bib-search-input"),
+  bibKindPills: document.getElementById("bib-kind-pills"),
+  btnBibSelectAll: document.getElementById("btn-bib-select-all"),
+  btnBibSelectNone: document.getElementById("btn-bib-select-none"),
+  bibEntryList: document.getElementById("bib-entry-list"),
+  bibPreviewSummary: document.getElementById("bib-preview-summary"),
+  bibPreview: document.getElementById("bib-preview"),
+  btnBibCopy: document.getElementById("btn-bib-copy"),
+  btnBibDownload: document.getElementById("btn-bib-download"),
+
+  addModal: document.getElementById("add-modal"),
+  btnCloseAdd: document.getElementById("btn-close-add"),
+  btnCancelAdd: document.getElementById("btn-cancel-add"),
+  btnConfirmAdd: document.getElementById("btn-confirm-add"),
+  addFileInput: document.getElementById("add-file-input"),
+  addFolderInput: document.getElementById("add-folder-input"),
+  btnAddPickFiles: document.getElementById("btn-add-pick-files"),
+  btnAddPickFolder: document.getElementById("btn-add-pick-folder"),
+  addFileChips: document.getElementById("add-file-chips"),
+  addRefsTextarea: document.getElementById("add-refs-textarea"),
+  chkAddReplace: document.getElementById("chk-add-replace"),
 };
 
 const ctx = els.canvas.getContext("2d");
 
-function showToast(msg) {
+function showToast(msg, kind = "error") {
   const toast = document.createElement("div");
-  toast.className = "toast";
-  toast.innerHTML = `<span class="toast-icon">!</span><span class="toast-msg"></span><button class="toast-close" title="Dismiss">✕</button>`;
+  toast.className = kind === "info" ? "toast toast-info" : "toast";
+  toast.innerHTML = `<span class="toast-icon">${kind === "info" ? "✓" : "!"}</span><span class="toast-msg"></span><button class="toast-close" title="Dismiss">✕</button>`;
   toast.querySelector(".toast-msg").textContent = msg;
   toast.querySelector(".toast-close").addEventListener("click", () => toast.remove());
   els.toastStack.appendChild(toast);
+  if (kind === "info") {
+    setTimeout(() => toast.remove(), 4800);
+  }
 }
 
 function setLoading(visible, title = "", sub = "", cancellable = false) {
@@ -539,8 +610,8 @@ function setSnapshot(snap) {
   }
   state.nodeByKey = map;
 
-  if (state.selectedNodeKey !== null && !map.has(state.selectedNodeKey)) {
-    state.selectedNodeKey = null;
+  for (const key of Array.from(state.selectedNodeKeys)) {
+    if (!map.has(key)) state.selectedNodeKeys.delete(key);
   }
   if (state.hoveredNodeKey !== null && !map.has(state.hoveredNodeKey)) {
     state.hoveredNodeKey = null;
@@ -559,8 +630,13 @@ function setSnapshot(snap) {
   }
 }
 
-function getSelectedNode() {
-  return state.selectedNodeKey !== null ? state.nodeByKey.get(state.selectedNodeKey) || null : null;
+function getSelectedNodes() {
+  const out = [];
+  for (const key of state.selectedNodeKeys) {
+    const n = state.nodeByKey.get(key);
+    if (n) out.push(n);
+  }
+  return out;
 }
 
 function getHoveredNode() {
@@ -583,122 +659,25 @@ function resizeCanvas() {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 }
 
-const DEPTH_LEVEL_COLORS = [
-  [88, 166, 255],  // Level 0: Seed Papers / Notes (blue)
-  [245, 194, 86],  // Level 1: Direct Sources (amber)
-  [78, 205, 196],  // Level 2: Depth 2 (teal)
-  [167, 139, 250], // Level 3: Depth 3 (violet)
-  [244, 114, 182], // Level 4+: Depth 4+ (rose)
-];
-
-function getDepthLabel(depth) {
-  const isResearch = state.snap?.stats?.research_mode !== false;
-  if (depth === 0) return isResearch ? "Level 0 · Seed Papers" : "Level 0 · Root Notes";
-  if (depth === 1) return isResearch ? "Level 1 · Direct Sources" : "Level 1 · Linked Notes";
-  return `Level ${depth} · Depth ${depth} Sources`;
-}
-
-function getDepthColor(depth) {
-  return DEPTH_LEVEL_COLORS[Math.min(depth || 0, DEPTH_LEVEL_COLORS.length - 1)];
-}
-
-function getDepthZ(depth, maxDepth = state.snap?.max_depth || 0) {
-  const mid = (maxDepth || 0) * 0.5;
-  return (mid - (depth || 0)) * state.layerSpacing * state.dimBlend;
-}
-
-function set3DMode(enabled, resetAngles = false) {
-  state.is3D = Boolean(enabled);
-  if (els.chk3d) els.chk3d.checked = state.is3D;
-  if (els.btnDim2d) {
-    els.btnDim2d.classList.toggle("active", !state.is3D);
-    els.btnDim2d.setAttribute("aria-pressed", String(!state.is3D));
-  }
-  if (els.btnDim3d) {
-    els.btnDim3d.classList.toggle("active", state.is3D);
-    els.btnDim3d.setAttribute("aria-pressed", String(state.is3D));
-  }
-  if (els.orbitHint) {
-    els.orbitHint.hidden = !state.is3D;
-  }
-  if (state.is3D && (resetAngles || Math.abs(state.targetPitch) < 0.25)) {
-    state.targetYaw = 0.42;
-    state.targetPitch = 0.94;
-  }
-  state.camYawVel = 0;
-  state.camPitchVel = 0;
-}
-
-function project3D(wx, wy, wz = 0) {
-  const blend = state.dimBlend;
-  if (blend < 0.001 && Math.abs(state.camYaw) < 0.001 && Math.abs(state.camPitch) < 0.001) {
-    return [
-      state.viewW * 0.5 + wx * state.camZoom + state.camX,
-      state.viewH * 0.5 + wy * state.camZoom + state.camY,
-      1.0,
-      0.0,
-    ];
-  }
-  const cosY = Math.cos(state.camYaw);
-  const sinY = Math.sin(state.camYaw);
-  const cosP = Math.cos(state.camPitch);
-  const sinP = Math.sin(state.camPitch);
-
-  const x1 = wx * cosY - wy * sinY;
-  const y1 = wx * sinY + wy * cosY;
-  const sy3 = y1 * cosP - wz * sinP;
-  const cz3 = y1 * sinP + wz * cosP;
-
-  const focal = 1650;
-  const k = state.camZoom * blend;
-  const persp = focal / Math.max(280, focal - cz3 * k);
-
+function worldToScreen(wx, wy) {
   return [
-    state.viewW * 0.5 + x1 * state.camZoom * persp + state.camX,
-    state.viewH * 0.5 + sy3 * state.camZoom * persp + state.camY,
-    persp,
-    cz3,
+    state.viewW * 0.5 + wx * state.camZoom + state.camX,
+    state.viewH * 0.5 + wy * state.camZoom + state.camY,
   ];
 }
 
-function worldToScreen(wx, wy, wz = 0) {
-  const [sx, sy] = project3D(wx, wy, wz);
-  return [sx, sy];
-}
-
-function screenToWorld(sx, sy, planeZ = 0) {
-  const blend = state.dimBlend;
-  if (blend < 0.001 && Math.abs(state.camYaw) < 0.001 && Math.abs(state.camPitch) < 0.001) {
-    return [
-      (sx - state.viewW * 0.5 - state.camX) / state.camZoom,
-      (sy - state.viewH * 0.5 - state.camY) / state.camZoom,
-    ];
-  }
-  const ux = (sx - state.viewW * 0.5 - state.camX) / state.camZoom;
-  const uy = (sy - state.viewH * 0.5 - state.camY) / state.camZoom;
-
-  const cosY = Math.cos(state.camYaw);
-  const sinY = Math.sin(state.camYaw);
-  const cosP = Math.cos(state.camPitch);
-  const sinP = Math.sin(state.camPitch);
-
-  const focal = 1650;
-  const k = state.camZoom * blend;
-  let denom = focal * cosP + uy * k * sinP;
-  if (Math.abs(denom) < 40) denom = denom >= 0 ? 40 : -40;
-  const y1 = (uy * (focal - k * planeZ * cosP) + focal * planeZ * sinP) / denom;
-  const cz3 = y1 * sinP + planeZ * cosP;
-  const persp = focal / Math.max(280, focal - cz3 * k);
-  const x1 = ux / persp;
-
-  return [x1 * cosY + y1 * sinY, -x1 * sinY + y1 * cosY];
+function screenToWorld(sx, sy) {
+  return [
+    (sx - state.viewW * 0.5 - state.camX) / state.camZoom,
+    (sy - state.viewH * 0.5 - state.camY) / state.camZoom,
+  ];
 }
 
 function zoomAround(sx, sy, factor) {
   const clamped = Math.max(0.65, Math.min(1.55, factor));
-  const [wx, wy] = screenToWorld(sx, sy, 0);
+  const [wx, wy] = screenToWorld(sx, sy);
   state.camZoom = Math.max(0.08, Math.min(5.5, state.camZoom * clamped));
-  const [nx, ny] = worldToScreen(wx, wy, 0);
+  const [nx, ny] = worldToScreen(wx, wy);
   state.camX += sx - nx;
   state.camY += sy - ny;
 }
@@ -738,57 +717,84 @@ function fitToView() {
     }
   }
   const ww = Math.max(140, maxX - minX);
-  const maxD = state.snap.max_depth || 0;
-  const extra3dH = state.is3D ? maxD * state.layerSpacing * 0.92 : 0;
-  const wh = Math.max(140, maxY - minY + extra3dH);
+  const wh = Math.max(140, maxY - minY);
   state.camZoom = Math.max(0.14, Math.min(2.4, Math.min((availW * 0.88) / ww, (availH * 0.86) / wh)));
   const cx = (minX + maxX) * 0.5;
   const cy = (minY + maxY) * 0.5;
   const verticalShift = (topPad - bottomPad) * 0.5;
-  if (state.is3D) {
-    state.camX = 0;
-    state.camY = verticalShift;
-    state.targetYaw = 0.42;
-    state.targetPitch = 0.94;
-  } else {
-    state.camX = -cx * state.camZoom;
-    state.camY = -cy * state.camZoom + verticalShift;
-  }
+  state.camX = -cx * state.camZoom;
+  state.camY = -cy * state.camZoom + verticalShift;
   state.camVelX = 0;
   state.camVelY = 0;
   state.camZoomVel = 0;
-  state.camYawVel = 0;
-  state.camPitchVel = 0;
 }
 
 function hitTestNode(sx, sy) {
   if (!state.snap) return null;
-  const maxDepth = state.snap.max_depth || 0;
   let best = null;
-  let bestScore = Infinity;
+  let bestDist = Infinity;
+  const zoomScale = Math.max(0.55, Math.min(2.0, state.camZoom));
   for (const n of state.snap.nodes) {
-    const wz = getDepthZ(n.depth, maxDepth);
-    const [nx, ny, persp, cz] = project3D(n.x, n.y, wz);
-    const rad = Math.max(11, n.radius * Math.max(0.55, Math.min(2.0, state.camZoom)) * persp) + 6;
+    const [nx, ny] = worldToScreen(n.x, n.y);
+    const rad = Math.max(11, n.radius * zoomScale) + 6;
     const d = Math.hypot(nx - sx, ny - sy);
-    if (d <= rad) {
-      // Slightly prefer nodes closer to camera in 3D when circles overlap
-      const score = d - cz * 0.002 * state.dimBlend;
-      if (score < bestScore) {
-        bestScore = score;
-        best = n;
-      }
+    if (d <= rad && d < bestDist) {
+      bestDist = d;
+      best = n;
     }
   }
   return best;
+}
+
+function getNodeRoleMeta(n) {
+  const isResearch = Boolean(state.snap?.stats?.research_mode);
+  if (n.kind === "Note") {
+    if (isResearch) {
+      return { label: "Original Paper", cls: "role-original" };
+    }
+    const isSrc = (n.tags || []).some((t) => {
+      const l = t.toLowerCase();
+      return l === "source" || l === "sources" || l === "paper" || l === "reference";
+    });
+    return isSrc
+      ? { label: "Source Note", cls: "role-shared" }
+      : { label: "Obsidian Note", cls: "role-original" };
+  }
+  if (n.kind === "Citation") {
+    return n.in_degree >= 2
+      ? { label: `Shared Source (${n.in_degree} papers)`, cls: "role-shared" }
+      : { label: "Parsed Source", cls: "role-parsed" };
+  }
+  if (n.kind === "Url") return { label: "External URL", cls: "role-parsed" };
+  if (n.kind === "UnresolvedNote") return { label: "Linked File", cls: "role-parsed" };
+  return { label: n.kind, cls: "role-parsed" };
+}
+
+function updateLegendForMode() {
+  if (!els.canvasLegend || !state.snap) return;
+  if (state.snap.stats?.research_mode) {
+    els.canvasLegend.innerHTML = `
+      <span><i class="dot dot-paper-orig"></i> Original Paper</span>
+      <span><i class="dot dot-source"></i> Shared Source</span>
+      <span><i class="dot dot-parsed"></i> Parsed Source</span>
+      <span><i class="dot dot-url"></i> URL</span>
+    `;
+  } else {
+    els.canvasLegend.innerHTML = `
+      <span><i class="dot dot-note"></i> Note</span>
+      <span><i class="dot dot-source"></i> Source / Citation</span>
+      <span><i class="dot dot-url"></i> URL</span>
+    `;
+  }
 }
 
 function refreshSidebarFromSnapshot() {
   if (!state.snap) return;
   const s = state.snap.stats;
   els.topbarStats.textContent = s.research_mode
-    ? `${s.visible_notes} papers • ${s.visible_citations} common sources • ${s.visible_edges} citations • ${s.multi_node_clusters} clusters`
+    ? `${s.visible_notes} original paper${s.visible_notes === 1 ? "" : "s"} • ${s.visible_citations} parsed sources • ${s.visible_edges} citations • ${s.multi_node_clusters} clusters`
     : `${s.visible_notes} notes • ${s.visible_edges} links • ${s.multi_node_clusters} clusters`;
+  updateLegendForMode();
 
   // Rebuild cluster list
   els.clusterList.innerHTML = "";
@@ -807,36 +813,113 @@ function refreshSidebarFromSnapshot() {
   updateInspector();
 }
 
+function updateMultiSelectButton() {
+  if (!els.btnMultiSelect) return;
+  const count = state.selectedNodeKeys.size;
+  const active = state.multiSelectMode || count > 1;
+  els.btnMultiSelect.classList.toggle("active", active);
+  els.btnMultiSelect.setAttribute("aria-pressed", String(state.multiSelectMode));
+  if (els.multiSelectLabel) {
+    if (count > 0 && (state.multiSelectMode || count > 1)) {
+      els.multiSelectLabel.textContent = `Multi-Select (${count})`;
+    } else if (state.multiSelectMode) {
+      els.multiSelectLabel.textContent = "Multi-Select: On";
+    } else {
+      els.multiSelectLabel.textContent = "Multi-Select";
+    }
+  }
+}
+
 function updateInspector() {
-  const n = getSelectedNode();
-  if (!n) {
+  updateMultiSelectButton();
+  const selected = getSelectedNodes();
+  if (selected.length === 0) {
     els.inspectorGroup.hidden = true;
     els.floatingInspector.hidden = true;
     return;
   }
   els.inspectorGroup.hidden = false;
   els.floatingInspector.hidden = false;
-  const authorsHtml = n.authors?.length
-    ? `<div class="inspector-meta"><strong>Authors:</strong> ${escapeHtml(n.authors.join(", "))}</div>`
-    : "";
-  const tagsHtml = n.tags?.length
-    ? `<div class="inspector-tags">${n.tags.map((t) => `<span class="tag-chip">#${escapeHtml(t)}</span>`).join("")}</div>`
-    : "";
-  const linkBtn = n.url
-    ? `<a class="btn btn-sm btn-accent" href="${escapeAttr(n.url)}" target="_blank" rel="noopener">Open DOI / Source ↗</a>`
-    : "";
 
-  const depthTag = `<span class="tag-chip" style="background:rgba(${getDepthColor(n.depth).join(",")},0.16);color:rgb(${getDepthColor(n.depth).join(",")})">${escapeHtml(getDepthLabel(n.depth))}</span>`;
-  const html = `
-    <div class="inspector-title">${escapeHtml(n.label)}</div>
-    <div class="inspector-meta">${escapeHtml(n.kind)} • ${n.in_degree} in / ${n.out_degree} out</div>
-    <div class="inspector-tags">${depthTag}</div>
-    ${authorsHtml}
-    ${tagsHtml}
-    ${linkBtn}
-  `;
-  els.inspectorBody.innerHTML = html;
-  els.floatingInspectorBody.innerHTML = html;
+  if (selected.length === 1) {
+    const n = selected[0];
+    if (els.floatingInspectorBadge) {
+      els.floatingInspectorBadge.textContent = "2-Hop Focus";
+    }
+    const fullName = n.full_title || n.label;
+    const fields = [];
+    if (n.authors?.length) {
+      fields.push(`<div class="inspector-field"><strong>Authors:</strong> ${escapeHtml(n.authors.join(", "))}</div>`);
+    }
+    if (n.year) {
+      fields.push(`<div class="inspector-field"><strong>Year:</strong> ${escapeHtml(n.year)}</div>`);
+    }
+    if (n.doi) {
+      const doiUrl = `https://doi.org/${encodeURI(n.doi)}`;
+      fields.push(`<div class="inspector-field"><strong>DOI:</strong> <a class="inspector-id-code" href="${escapeAttr(doiUrl)}" target="_blank" rel="noopener">${escapeHtml(n.doi)}</a></div>`);
+    } else if (n.arxiv) {
+      const axUrl = `https://arxiv.org/abs/${encodeURI(n.arxiv)}`;
+      fields.push(`<div class="inspector-field"><strong>arXiv:</strong> <a class="inspector-id-code" href="${escapeAttr(axUrl)}" target="_blank" rel="noopener">${escapeHtml(n.arxiv)}</a></div>`);
+    } else if (n.url) {
+      fields.push(`<div class="inspector-field"><strong>URL:</strong> <a class="inspector-id-code" href="${escapeAttr(n.url)}" target="_blank" rel="noopener">${escapeHtml(n.url)}</a></div>`);
+    }
+    const fieldsHtml = fields.length
+      ? `<div class="inspector-fields">${fields.join("")}</div>`
+      : "";
+    const tagsHtml = n.tags?.length
+      ? `<div class="inspector-tags">${n.tags.map((t) => `<span class="tag-chip">#${escapeHtml(t)}</span>`).join("")}</div>`
+      : "";
+    const linkBtn = n.url
+      ? `<a class="btn btn-sm btn-accent" href="${escapeAttr(n.url)}" target="_blank" rel="noopener">Open Source ↗</a>`
+      : "";
+
+    const role = getNodeRoleMeta(n);
+    const html = `
+      <div class="inspector-title">${escapeHtml(fullName)}</div>
+      <div class="inspector-tags"><span class="role-badge ${role.cls}">${escapeHtml(role.label)}</span></div>
+      ${fieldsHtml}
+      <div class="inspector-meta">${n.in_degree} incoming • ${n.out_degree} outgoing links</div>
+      ${tagsHtml}
+      <div class="inspector-actions">
+        <button type="button" class="btn btn-sm btn-primary" data-action="export-linked">Export BibTeX (.bib)</button>
+        ${linkBtn}
+      </div>
+    `;
+    els.inspectorBody.innerHTML = html;
+    els.floatingInspectorBody.innerHTML = html;
+  } else {
+    if (els.floatingInspectorBadge) {
+      els.floatingInspectorBadge.textContent = `${selected.length} Nodes Selected`;
+    }
+    const chipsHtml = selected
+      .map(
+        (n) =>
+          `<span class="selected-chip"><span title="${escapeAttr(n.label)}">${escapeHtml(n.label)}</span><button type="button" data-unselect-key="${escapeAttr(n.key || String(n.id))}" title="Remove from selection">✕</button></span>`
+      )
+      .join("");
+    const html = `
+      <div class="inspector-title">${selected.length} nodes selected</div>
+      <div class="selected-chips">${chipsHtml}</div>
+      <div class="inspector-actions">
+        <button type="button" class="btn btn-sm btn-primary" data-action="export-linked">Export Selected &amp; Linked (.bib / .md)</button>
+      </div>
+    `;
+    els.inspectorBody.innerHTML = html;
+    els.floatingInspectorBody.innerHTML = html;
+  }
+
+  for (const container of [els.inspectorBody, els.floatingInspectorBody]) {
+    container.querySelector('[data-action="export-linked"]')?.addEventListener("click", () => {
+      openExportModal();
+    });
+    container.querySelectorAll("[data-unselect-key]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const k = btn.getAttribute("data-unselect-key");
+        if (k) state.selectedNodeKeys.delete(k);
+        updateInspector();
+      });
+    });
+  }
 }
 
 function escapeHtml(s) {
@@ -872,26 +955,26 @@ function drawFrame() {
   const snap = state.snap;
   if (!snap) return;
 
-  // Resolve active focused node by stable key (never blacks out if re-indexed)
-  const selNode = getSelectedNode();
-  const selId = selNode ? selNode.id : null;
+  // Resolve active selected nodes by stable key (supports Shift-click multi-select!)
+  const selectedNodes = getSelectedNodes();
+  const selIds = new Set(selectedNodes.map((n) => n.id));
   const selHop1 = new Set();
   const selHop2 = new Set();
-  if (selId !== null) {
+  if (selIds.size > 0) {
     for (const e of snap.edges) {
-      if (e.source === selId) selHop1.add(e.target);
-      else if (e.target === selId) selHop1.add(e.source);
+      if (selIds.has(e.source) && !selIds.has(e.target)) selHop1.add(e.target);
+      if (selIds.has(e.target) && !selIds.has(e.source)) selHop1.add(e.source);
     }
     for (const e of snap.edges) {
-      if (selHop1.has(e.source) && e.target !== selId && !selHop1.has(e.target)) {
+      if (selHop1.has(e.source) && !selIds.has(e.target) && !selHop1.has(e.target)) {
         selHop2.add(e.target);
       }
-      if (selHop1.has(e.target) && e.source !== selId && !selHop1.has(e.source)) {
+      if (selHop1.has(e.target) && !selIds.has(e.source) && !selHop1.has(e.source)) {
         selHop2.add(e.source);
       }
     }
   }
-  const hasSelectedFocus = selId !== null;
+  const hasSelectedFocus = selIds.size > 0;
 
   // Compute hover 1-hop spotlight (only when no node is actively click-focused)
   const hoverNode = getHoveredNode();
@@ -931,7 +1014,7 @@ function drawFrame() {
   // Track which clusters contain focused/matched nodes so unrelated bubbles dim during focus/search
   const activeBubbleClusters = new Set();
   if (hasSelectedFocus) {
-    if (selNode) activeBubbleClusters.add(selNode.cluster_id);
+    for (const n of selectedNodes) activeBubbleClusters.add(n.cluster_id);
     for (const nid of selHop1) {
       const n = snap.nodes[nid];
       if (n) activeBubbleClusters.add(n.cluster_id);
@@ -944,129 +1027,12 @@ function drawFrame() {
     }
   }
 
-  const maxDepth = snap.max_depth || 0;
-  const blend = state.dimBlend;
-
-  // Precompute 3D projected coordinates for every node once per frame
-  const projNodes = new Array(snap.nodes.length);
-  const depthCounts = new Map();
-  let minWX = Infinity, maxWX = -Infinity, minWY = Infinity, maxWY = -Infinity;
+  // Precompute 2D screen coordinates for every node once per frame
+  const screenNodes = new Array(snap.nodes.length);
   for (let i = 0; i < snap.nodes.length; i++) {
     const n = snap.nodes[i];
-    const d = n.depth || 0;
-    depthCounts.set(d, (depthCounts.get(d) || 0) + 1);
-    if (n.x < minWX) minWX = n.x;
-    if (n.x > maxWX) maxWX = n.x;
-    if (n.y < minWY) minWY = n.y;
-    if (n.y > maxWY) maxWY = n.y;
-    const wz = getDepthZ(d, maxDepth);
-    const [sx, sy, persp, cz] = project3D(n.x, n.y, wz);
-    projNodes[i] = { sx, sy, persp, cz, wz };
-  }
-
-  // Layer 0 (3D only): Translucent Horizontal Depth-Level Glass Planes
-  if (blend > 0.03 && snap.nodes.length > 0) {
-    const padX = Math.max(110, (maxWX - minWX) * 0.14);
-    const padY = Math.max(110, (maxWY - minWY) * 0.14);
-    const xMin = minWX - padX;
-    const xMax = maxWX + padX;
-    const yMin = minWY - padY;
-    const yMax = maxWY + padY;
-
-    const levels = [];
-    for (let d = 0; d <= maxDepth; d++) {
-      if (!depthCounts.has(d)) continue;
-      const wz = getDepthZ(d, maxDepth);
-      const [, , , centerCz] = project3D((xMin + xMax) * 0.5, (yMin + yMax) * 0.5, wz);
-      levels.push({ d, wz, centerCz, count: depthCounts.get(d) || 0 });
-    }
-    // Paint farthest depth shelf first
-    levels.sort((a, b) => a.centerCz - b.centerCz);
-
-    for (const lv of levels) {
-      const [lr, lg, lb] = getDepthColor(lv.d);
-      const c0 = project3D(xMin, yMin, lv.wz);
-      const c1 = project3D(xMax, yMin, lv.wz);
-      const c2 = project3D(xMax, yMax, lv.wz);
-      const c3 = project3D(xMin, yMax, lv.wz);
-
-      ctx.save();
-      ctx.beginPath();
-      ctx.moveTo(c0[0], c0[1]);
-      ctx.lineTo(c1[0], c1[1]);
-      ctx.lineTo(c2[0], c2[1]);
-      ctx.lineTo(c3[0], c3[1]);
-      ctx.closePath();
-
-      ctx.fillStyle = `rgba(${lr},${lg},${lb},${(0.055 * blend).toFixed(3)})`;
-      ctx.fill();
-      ctx.strokeStyle = `rgba(${lr},${lg},${lb},${(0.32 * blend).toFixed(3)})`;
-      ctx.lineWidth = 1.25;
-      ctx.stroke();
-
-      // Subtle architectural grid lines on each level plane
-      ctx.strokeStyle = `rgba(${lr},${lg},${lb},${(0.08 * blend).toFixed(3)})`;
-      ctx.lineWidth = 0.8;
-      const gridSteps = 4;
-      for (let g = 1; g < gridSteps; g++) {
-        const t = g / gridSteps;
-        const gx = xMin + (xMax - xMin) * t;
-        const gy = yMin + (yMax - yMin) * t;
-        const a = project3D(gx, yMin, lv.wz);
-        const b = project3D(gx, yMax, lv.wz);
-        ctx.beginPath();
-        ctx.moveTo(a[0], a[1]);
-        ctx.lineTo(b[0], b[1]);
-        ctx.stroke();
-
-        const p = project3D(xMin, gy, lv.wz);
-        const q = project3D(xMax, gy, lv.wz);
-        ctx.beginPath();
-        ctx.moveTo(p[0], p[1]);
-        ctx.lineTo(q[0], q[1]);
-        ctx.stroke();
-      }
-
-      // Glowing Level Badge pinned to the left corner of each plane
-      const anchor = c0[0] <= c3[0] ? c0 : c3;
-      const badge = `${getDepthLabel(lv.d)} (${lv.count})`;
-      ctx.font = "600 11.5px Inter, system-ui, sans-serif";
-      const tw = ctx.measureText(badge).width;
-      const bw = tw + 18;
-      const bh = 22;
-      const bx = anchor[0] + 6;
-      const by = anchor[1] - bh * 0.5;
-
-      ctx.globalAlpha = Math.min(1, blend * 1.15);
-      ctx.beginPath();
-      ctx.roundRect(bx, by, bw, bh, 11);
-      ctx.fillStyle = "rgba(13, 17, 25, 0.9)";
-      ctx.fill();
-      ctx.strokeStyle = `rgba(${lr},${lg},${lb},0.68)`;
-      ctx.lineWidth = 1.1;
-      ctx.stroke();
-
-      ctx.fillStyle = `rgb(${lr},${lg},${lb})`;
-      ctx.textAlign = "left";
-      ctx.textBaseline = "middle";
-      ctx.fillText(badge, bx + 9, by + bh * 0.5 + 0.5);
-      ctx.restore();
-    }
-  }
-
-  // Compute average Z plane per cluster so cluster bubbles sit neatly on their 3D level
-  const clusterAvgZ = new Map();
-  if (blend > 0.01) {
-    const sums = new Map();
-    const cnts = new Map();
-    for (let i = 0; i < snap.nodes.length; i++) {
-      const cid = snap.nodes[i].cluster_id;
-      sums.set(cid, (sums.get(cid) || 0) + projNodes[i].wz);
-      cnts.set(cid, (cnts.get(cid) || 0) + 1);
-    }
-    for (const [cid, sum] of sums.entries()) {
-      clusterAvgZ.set(cid, sum / (cnts.get(cid) || 1));
-    }
+    const [sx, sy] = worldToScreen(n.x, n.y);
+    screenNodes[i] = { sx, sy };
   }
 
   // Layer 1: Cluster Background Bubbles
@@ -1079,8 +1045,7 @@ function drawFrame() {
       dimmed = !activeBubbleClusters.has(b.cluster_id);
     }
 
-    const bz = clusterAvgZ.get(b.cluster_id) || 0;
-    const pts = b.polygon.map(([px, py]) => worldToScreen(px, py, bz));
+    const pts = b.polygon.map(([px, py]) => worldToScreen(px, py));
     ctx.beginPath();
     const mid = (a, c) => [(a[0] + c[0]) * 0.5, (a[1] + c[1]) * 0.5];
     const start = mid(pts[pts.length - 1], pts[0]);
@@ -1099,7 +1064,7 @@ function drawFrame() {
         ? 0.18
         : dimmed
           ? 0.035
-          : blend > 0.2 ? 0.075 : 0.11;
+          : 0.11;
     const strokeAlpha = hasSelectedFocus
       ? (dimmed ? 0.12 : 0.34)
       : focused
@@ -1118,7 +1083,7 @@ function drawFrame() {
     ctx.restore();
 
     // Cluster tag pill at top crown
-    const [lx, ly] = worldToScreen(b.label_pos[0], b.label_pos[1], bz);
+    const [lx, ly] = worldToScreen(b.label_pos[0], b.label_pos[1]);
     const badge = `${b.label} (${b.node_count})`;
     ctx.font = "600 12px Inter, system-ui, sans-serif";
     const tw = ctx.measureText(badge).width;
@@ -1141,31 +1106,23 @@ function drawFrame() {
     ctx.fillText(badge, lx, py + ph * 0.5 + 0.5);
   }
 
-  // Layer 2: Edges (depth-sorted in 3D with graceful inter-level curves)
+  // Layer 2: Edges
   const nodeMap = snap.nodes;
-  const edgeOrder = snap.edges.map((e, idx) => {
-    const ps = projNodes[e.source];
-    const pt = projNodes[e.target];
-    return { e, idx, cz: ps && pt ? (ps.cz + pt.cz) * 0.5 : 0 };
-  });
-  if (blend > 0.02) {
-    edgeOrder.sort((a, b) => a.cz - b.cz);
-  }
+  const zoomScale = Math.max(0.55, Math.min(2.0, state.camZoom));
 
-  for (const { e } of edgeOrder) {
+  for (const e of snap.edges) {
     const src = nodeMap[e.source];
     const dst = nodeMap[e.target];
-    const ps = projNodes[e.source];
-    const pt = projNodes[e.target];
+    const ps = screenNodes[e.source];
+    const pt = screenNodes[e.target];
     if (!src || !dst || !ps || !pt) continue;
 
     const x0 = ps.sx, y0 = ps.sy;
     const x1 = pt.sx, y1 = pt.sy;
-    const crossLevel = blend > 0.05 && (src.depth || 0) !== (dst.depth || 0);
-    const [r, g, b] = crossLevel ? getDepthColor(dst.depth || 0) : e.color;
+    const [r, g, b] = e.color;
 
     const isSelHop1Edge =
-      hasSelectedFocus && (e.source === selId || e.target === selId);
+      hasSelectedFocus && (selIds.has(e.source) || selIds.has(e.target));
     const isSelHop2Edge =
       hasSelectedFocus &&
       !isSelHop1Edge &&
@@ -1178,7 +1135,7 @@ function drawFrame() {
       src.cluster_id === hiClusterId &&
       dst.cluster_id === hiClusterId;
 
-    let alpha = crossLevel ? 0.36 : e.same_cluster ? 0.44 : 0.28;
+    let alpha = e.same_cluster ? 0.44 : 0.28;
     if (hasSelectedFocus) {
       if (isSelHop1Edge) alpha = 0.92;
       else if (isSelHop2Edge) alpha = 0.52;
@@ -1200,21 +1157,9 @@ function drawFrame() {
     const dx = x1 - x0;
     const dy = y1 - y0;
     const dist = Math.hypot(dx, dy) || 1;
-    let mx, my;
-    if (crossLevel) {
-      // Graceful 3D arch connecting different depth shelves
-      const midW = project3D(
-        (src.x + dst.x) * 0.5,
-        (src.y + dst.y) * 0.5,
-        (ps.wz + pt.wz) * 0.5 + 22 * blend
-      );
-      mx = midW[0] - (dy / dist) * dist * 0.06;
-      my = midW[1] + (dx / dist) * dist * 0.06;
-    } else {
-      const curve = e.same_cluster ? dist * 0.05 : dist * 0.08;
-      mx = (x0 + x1) * 0.5 - (dy / dist) * curve;
-      my = (y0 + y1) * 0.5 + (dx / dist) * curve;
-    }
+    const curve = e.same_cluster ? dist * 0.05 : dist * 0.08;
+    const mx = (x0 + x1) * 0.5 - (dy / dist) * curve;
+    const my = (y0 + y1) * 0.5 + (dx / dist) * curve;
 
     ctx.beginPath();
     ctx.moveTo(x0, y0);
@@ -1224,7 +1169,7 @@ function drawFrame() {
     ctx.stroke();
 
     if (state.showArrows && !e.bidirectional && dist > 18) {
-      const dstRad = dst.radius * Math.max(0.55, Math.min(2.0, state.camZoom)) * pt.persp + 3.5;
+      const dstRad = dst.radius * zoomScale + 3.5;
       const tx = x1 - mx;
       const ty = y1 - my;
       const tlen = Math.hypot(tx, ty) || 1;
@@ -1232,7 +1177,7 @@ function drawFrame() {
       const uy = ty / tlen;
       const tipX = x1 - ux * dstRad;
       const tipY = y1 - uy * dstRad;
-      const al = Math.max(5, Math.min(10, 6.5 * state.camZoom * pt.persp));
+      const al = Math.max(5, Math.min(10, 6.5 * state.camZoom));
       const aw = al * 0.46;
       const bx = tipX - ux * al;
       const by = tipY - uy * al;
@@ -1247,22 +1192,20 @@ function drawFrame() {
     }
   }
 
-  // Layer 3A: Nodes (painter's order back-to-front in 3D, all shapes drawn before labels)
+  // Layer 3A: Nodes (all shapes drawn before labels)
   const maxIn = Math.max(1, ...snap.nodes.map((n) => n.in_degree));
   const labelQueue = [];
-  const nodeOrder = snap.nodes.map((n, i) => ({ n, p: projNodes[i] }));
-  if (blend > 0.02) {
-    nodeOrder.sort((a, b) => a.p.cz - b.p.cz);
-  }
 
-  for (const { n, p } of nodeOrder) {
+  for (let i = 0; i < snap.nodes.length; i++) {
+    const n = snap.nodes[i];
+    const p = screenNodes[i];
     const cx = p.sx;
     const cy = p.sy;
-    const rad = n.radius * Math.max(0.55, Math.min(2.0, state.camZoom)) * p.persp;
+    const rad = n.radius * zoomScale;
     const [r, g, b] = n.color;
 
     const isHover = hoverId === n.id;
-    const isSel = selId === n.id;
+    const isSel = selIds.has(n.id);
     const isHop1 = hasSelectedFocus && selHop1.has(n.id);
     const isHop2 = hasSelectedFocus && selHop2.has(n.id);
     const isFocusHit = focusMatches.has(n.id);
@@ -1290,11 +1233,10 @@ function drawFrame() {
       alpha = dimmed ? 0.18 : 1.0;
     }
 
-    // Subtle atmospheric depth cueing in 3D for far-away background nodes
-    if (!dimmed && !isSel && !isHover && blend > 0.1) {
-      const depthCue = Math.max(0.68, Math.min(1.0, 0.84 + (p.persp - 0.85) * 0.55));
-      alpha *= depthCue;
-    }
+    const isResearchMode = Boolean(snap.stats?.research_mode);
+    const isOriginalPaper = isResearchMode && n.kind === "Note";
+    const isSharedCitation = n.kind === "Citation" && n.in_degree >= 2;
+    const isParsedSingle = n.kind === "Citation" && n.in_degree < 2;
 
     // Outer highlight ring
     if (isSel) {
@@ -1320,6 +1262,20 @@ function drawFrame() {
       ctx.strokeStyle = `rgba(${r},${g},${b},0.65)`;
       ctx.lineWidth = 1.4;
       ctx.stroke();
+    } else if (!dimmed && isOriginalPaper) {
+      // Crisp bright double-ring halo so Original Uploaded Papers stand out immediately from parsed sources!
+      ctx.beginPath();
+      ctx.arc(cx, cy, rad + 3.6, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(235, 246, 255, ${(0.82 * alpha).toFixed(2)})`;
+      ctx.lineWidth = 1.9;
+      ctx.stroke();
+    } else if (!dimmed && isSharedCitation) {
+      // Warm gold outer aura around shared cited sources (cited by 2+ papers)
+      ctx.beginPath();
+      ctx.arc(cx, cy, rad + 3.8, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(245, 194, 86, ${(0.45 * alpha).toFixed(2)})`;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
     } else if (!dimmed && !hasSelectedFocus && n.in_degree >= 2 && n.in_degree * 2 >= maxIn) {
       ctx.beginPath();
       ctx.arc(cx, cy, rad + 3.2, 0, Math.PI * 2);
@@ -1333,9 +1289,23 @@ function drawFrame() {
     ctx.lineWidth = 1.4;
 
     if (n.kind === "Citation") {
-      drawHexagon(ctx, cx, cy, rad * 1.15);
-      ctx.fill();
-      ctx.stroke();
+      if (isParsedSingle) {
+        // Single-paper parsed source: dark translucent hexagon with dashed colored border
+        ctx.save();
+        drawHexagon(ctx, cx, cy, rad * 1.12);
+        ctx.fillStyle = `rgba(18, 24, 36, ${(0.88 * alpha).toFixed(2)})`;
+        ctx.fill();
+        ctx.setLineDash([4, 2.5]);
+        ctx.strokeStyle = `rgba(${r},${g},${b},${(0.92 * alpha).toFixed(2)})`;
+        ctx.lineWidth = 1.7;
+        ctx.stroke();
+        ctx.restore();
+      } else {
+        // Shared source (cited by 2+ papers): solid glowing hexagon
+        drawHexagon(ctx, cx, cy, rad * 1.18);
+        ctx.fill();
+        ctx.stroke();
+      }
     } else if (n.kind === "Url") {
       const d = rad * 1.22;
       ctx.beginPath();
@@ -1364,6 +1334,13 @@ function drawFrame() {
       ctx.arc(cx, cy, rad, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
+      if (isOriginalPaper) {
+        // Subtle crisp center core dot on original uploaded papers
+        ctx.beginPath();
+        ctx.arc(cx, cy, Math.max(2.2, rad * 0.3), 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(255,255,255,${(0.75 * alpha).toFixed(2)})`;
+        ctx.fill();
+      }
     }
 
     // Queue label for Layer 3B (drawn on top of all nodes with priority-ordered collision culling)
@@ -1409,8 +1386,9 @@ function drawFrame() {
           ? 10.5
           : Math.max(9.5, Math.min(13, 10.5 * state.camZoom));
     ctx.font = `${isSel ? 700 : isHop1 || isHover ? 600 : 400} ${fontSize}px Inter, system-ui, sans-serif`;
+    const canvasLbl = isSel || isHover ? truncateText(n.label, 68) : truncateText(n.label, 42);
     const ly = cy + rad + 6;
-    const textW = ctx.measureText(n.label).width;
+    const textW = ctx.measureText(canvasLbl).width;
     const box = [cx - textW * 0.5 - 4, ly - 1, cx + textW * 0.5 + 4, ly + fontSize + 3];
 
     // Always draw selected, hovered, focus-matched, and hop-1 labels; cull overlapping background/hop-2 labels
@@ -1431,7 +1409,7 @@ function drawFrame() {
     ctx.globalAlpha = isHop2 ? 0.85 : 1.0;
     ctx.lineWidth = 3.4;
     ctx.strokeStyle = "rgba(11,15,23,0.92)";
-    ctx.strokeText(n.label, cx, ly);
+    ctx.strokeText(canvasLbl, cx, ly);
     ctx.fillStyle = isSel
       ? "#ffffff"
       : isFocusHit
@@ -1441,7 +1419,7 @@ function drawFrame() {
           : n.kind === "Url"
             ? "#94e2dc"
             : "#e6edf3";
-    ctx.fillText(n.label, cx, ly);
+    ctx.fillText(canvasLbl, cx, ly);
     ctx.restore();
   }
 }
@@ -1467,39 +1445,8 @@ function tick(now) {
   const dtSec = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
   lastTime = now;
 
-  // Smooth 2D <-> 3D morph animation & weighted 3D orbit inertia
-  const step60 = dtSec * 60;
-  const targetBlend = state.is3D ? 1 : 0;
-  const blendLerp = 1 - Math.pow(0.84, step60);
-  if (Math.abs(state.dimBlend - targetBlend) > 0.001) {
-    state.dimBlend += (targetBlend - state.dimBlend) * blendLerp;
-  } else {
-    state.dimBlend = targetBlend;
-  }
-
-  if (state.is3D) {
-    if (!state.isOrbiting) {
-      if (Math.abs(state.camYawVel) > 0.0001 || Math.abs(state.camPitchVel) > 0.0001) {
-        state.targetYaw += state.camYawVel * step60;
-        state.targetPitch = Math.max(0.18, Math.min(1.42, state.targetPitch + state.camPitchVel * step60));
-        const orbitFriction = Math.pow(0.9, step60);
-        state.camYawVel *= orbitFriction;
-        state.camPitchVel *= orbitFriction;
-      } else {
-        state.camYawVel = 0;
-        state.camPitchVel = 0;
-      }
-    }
-    state.camYaw += (state.targetYaw - state.camYaw) * blendLerp;
-    state.camPitch += (state.targetPitch - state.camPitch) * blendLerp;
-  } else {
-    state.camYaw += (0 - state.camYaw) * blendLerp;
-    state.camPitch += (0 - state.camPitch) * blendLerp;
-    if (Math.abs(state.camYaw) < 0.0005) state.camYaw = 0;
-    if (Math.abs(state.camPitch) < 0.0005) state.camPitch = 0;
-  }
-
   // Weighted camera pan drift & smooth zoom inertia
+  const step60 = dtSec * 60;
   if (!state.isPanning) {
     const speed = Math.hypot(state.camVelX, state.camVelY);
     if (speed > 0.04) {
@@ -1574,26 +1521,19 @@ function setupCanvasInteractions() {
   const canvas = els.canvas;
   const DRAG_DEADZONE = 5;
 
-  canvas.addEventListener("contextmenu", (e) => {
-    if (state.is3D) e.preventDefault();
-  });
-
   canvas.addEventListener("pointerdown", (e) => {
-    const isPrimary = e.button === 0;
-    const isRightPan3D = state.is3D && e.button === 2;
-    if (!isPrimary && !isRightPan3D) return;
+    if (e.button !== 0) return;
     const rect = canvas.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
-    const hit = isPrimary ? hitTestNode(sx, sy) : null;
+    const hit = hitTestNode(sx, sy);
     state.lastPointer = [sx, sy];
     state.pointerDownPos = [sx, sy];
+    state.pointerDownMulti = Boolean(e.shiftKey || e.ctrlKey || e.metaKey || state.multiSelectMode);
     // Arrest any ongoing drift immediately on grab for crisp tactile control
     state.camVelX = 0;
     state.camVelY = 0;
     state.camZoomVel = 0;
-    state.camYawVel = 0;
-    state.camPitchVel = 0;
 
     if (hit) {
       state.dragCandidateKey = hit.key || String(hit.id);
@@ -1601,13 +1541,6 @@ function setupCanvasInteractions() {
       state.dragActivated = false;
       state.pendingDrag = null;
       state.lastDragWorld = [hit.x, hit.y];
-      canvas.setPointerCapture(e.pointerId);
-      canvas.style.cursor = "grabbing";
-    } else if (state.is3D && isPrimary && !e.shiftKey) {
-      // Left-drag background in 3D mode orbits smoothly around the citation tower
-      state.isOrbiting = true;
-      state.panMoved = false;
-      state.lastPanTime = performance.now();
       canvas.setPointerCapture(e.pointerId);
       canvas.style.cursor = "grabbing";
     } else {
@@ -1634,32 +1567,8 @@ function setupCanvasInteractions() {
         }
       }
       if (state.dragActivated && state.draggingNodeKey !== null) {
-        const dn = state.nodeByKey.get(state.draggingNodeKey);
-        const planeZ = dn ? getDepthZ(dn.depth, state.snap?.max_depth || 0) : 0;
-        state.pendingDrag = screenToWorld(sx, sy, planeZ);
+        state.pendingDrag = screenToWorld(sx, sy);
       }
-      return;
-    }
-
-    if (state.isOrbiting && state.lastPointer) {
-      const dx = sx - state.lastPointer[0];
-      const dy = sy - state.lastPointer[1];
-      if (!state.panMoved && state.pointerDownPos) {
-        const total = Math.hypot(sx - state.pointerDownPos[0], sy - state.pointerDownPos[1]);
-        if (total >= DRAG_DEADZONE) state.panMoved = true;
-      }
-      if (state.panMoved) {
-        const dyaw = dx * 0.0068;
-        const dpitch = dy * 0.0058;
-        state.targetYaw += dyaw;
-        state.targetPitch = Math.max(0.18, Math.min(1.42, state.targetPitch + dpitch));
-        state.camYaw = state.targetYaw;
-        state.camPitch = state.targetPitch;
-        state.camYawVel = state.camYawVel * 0.5 + dyaw * 0.5;
-        state.camPitchVel = state.camPitchVel * 0.5 + dpitch * 0.5;
-        state.lastPanTime = performance.now();
-      }
-      state.lastPointer = [sx, sy];
       return;
     }
 
@@ -1685,11 +1594,10 @@ function setupCanvasInteractions() {
     state.hoveredNodeKey = hit ? hit.key || String(hit.id) : null;
     canvas.style.cursor = hit ? "grab" : "default";
     if (hit) {
-      const dColor = getDepthColor(hit.depth).join(",");
-      const depthRow = `<div style="color:rgb(${dColor});font-size:11px;margin-top:2px;">${escapeHtml(getDepthLabel(hit.depth))}</div>`;
+      const role = getNodeRoleMeta(hit);
       const authors = hit.authors?.length ? `<div style="color:#9db2ce;margin-top:3px;">${escapeHtml(hit.authors.slice(0, 4).join(", "))}</div>` : "";
       const tags = hit.tags?.length ? `<div style="color:#7cb8ff;margin-top:3px;">${hit.tags.slice(0, 5).map((t) => "#" + escapeHtml(t)).join(" ")}</div>` : "";
-      els.tooltip.innerHTML = `<div style="font-weight:700">${escapeHtml(hit.label)}</div><div style="color:#8b9bb4">${hit.in_degree} in / ${hit.out_degree} out • ${escapeHtml(hit.kind)}</div>${depthRow}${authors}${tags}`;
+      els.tooltip.innerHTML = `<div style="font-weight:700">${escapeHtml(hit.label)}</div><div style="margin-top:3px;"><span class="role-badge ${role.cls}">${escapeHtml(role.label)}</span> <span style="color:#8b9bb4;margin-left:4px;">${hit.in_degree} in / ${hit.out_degree} out</span></div>${authors}${tags}<div style="color:#6d7c94;font-size:11px;margin-top:3px;">Shift+click to multi-select</div>`;
       els.tooltip.hidden = false;
       positionTooltip(sx, sy);
     } else {
@@ -1698,35 +1606,57 @@ function setupCanvasInteractions() {
   });
 
   canvas.addEventListener("pointerleave", () => {
-    if (!state.isPanning && !state.isOrbiting && state.dragCandidateKey === null) {
+    if (!state.isPanning && state.dragCandidateKey === null) {
       state.hoveredNodeKey = null;
       els.tooltip.hidden = true;
     }
   });
 
-  const endPointer = () => {
+  const endPointer = (e) => {
     if (state.dragCandidateKey !== null) {
       if (state.dragActivated && state.draggingNodeKey !== null && state.wasm) {
         const dragged = state.nodeByKey.get(state.draggingNodeKey);
         if (dragged) state.wasm.releaseNode(dragged.id);
       } else {
-        // Pure click on a node (< deadzone): toggle 2-hop focus on/off cleanly
-        state.selectedNodeKey =
-          state.selectedNodeKey === state.dragCandidateKey ? null : state.dragCandidateKey;
+        const key = state.dragCandidateKey;
+        const isMulti = Boolean(
+          state.multiSelectMode ||
+          state.pointerDownMulti ||
+          (e && (e.shiftKey || e.ctrlKey || e.metaKey))
+        );
+        if (isMulti) {
+          // Multi-select mode or Shift/Ctrl/Cmd+click: toggle this node in multi-selection set
+          if (state.selectedNodeKeys.has(key)) {
+            state.selectedNodeKeys.delete(key);
+          } else {
+            state.selectedNodeKeys.add(key);
+          }
+        } else {
+          // Plain click: toggle single focus on/off
+          if (state.selectedNodeKeys.size === 1 && state.selectedNodeKeys.has(key)) {
+            state.selectedNodeKeys.clear();
+          } else {
+            state.selectedNodeKeys.clear();
+            state.selectedNodeKeys.add(key);
+          }
+        }
         updateInspector();
       }
     }
 
-    if (state.isPanning || state.isOrbiting) {
+    if (state.isPanning) {
       if (!state.panMoved) {
-        // Short click on empty canvas clears node focus & cluster highlight with zero drift
+        // Short click on empty canvas clears node focus & cluster highlight (unless Multi-Select / Shift held)
         state.camVelX = 0;
         state.camVelY = 0;
-        state.camYawVel = 0;
-        state.camPitchVel = 0;
         let changed = false;
-        if (state.selectedNodeKey !== null) {
-          state.selectedNodeKey = null;
+        const keepMulti = Boolean(
+          state.multiSelectMode ||
+          state.pointerDownMulti ||
+          (e && (e.shiftKey || e.ctrlKey || e.metaKey))
+        );
+        if (!keepMulti && state.selectedNodeKeys.size > 0) {
+          state.selectedNodeKeys.clear();
           updateInspector();
           changed = true;
         }
@@ -1740,18 +1670,13 @@ function setupCanvasInteractions() {
         if (idleMs > 90) {
           state.camVelX = 0;
           state.camVelY = 0;
-          state.camYawVel = 0;
-          state.camPitchVel = 0;
-        } else if (state.isPanning) {
+        } else {
           const maxV = 34;
           const mag = Math.hypot(state.camVelX, state.camVelY);
           if (mag > maxV) {
             state.camVelX = (state.camVelX / mag) * maxV;
             state.camVelY = (state.camVelY / mag) * maxV;
           }
-        } else if (state.isOrbiting) {
-          state.camYawVel = Math.max(-0.045, Math.min(0.045, state.camYawVel));
-          state.camPitchVel = Math.max(-0.035, Math.min(0.035, state.camPitchVel));
         }
       }
     }
@@ -1762,8 +1687,8 @@ function setupCanvasInteractions() {
     state.pendingDrag = null;
     state.lastDragWorld = null;
     state.pointerDownPos = null;
+    state.pointerDownMulti = false;
     state.isPanning = false;
-    state.isOrbiting = false;
     state.panMoved = false;
     state.lastPointer = null;
     canvas.style.cursor = getHoveredNode() ? "grab" : "default";
@@ -1771,18 +1696,26 @@ function setupCanvasInteractions() {
   canvas.addEventListener("pointerup", endPointer);
   canvas.addEventListener("pointercancel", endPointer);
 
-  // Escape clears focus; "3" toggles 2D <-> 3D cleanly when not typing in an input
+  // Escape closes open modals or clears selection/focus
   window.addEventListener("keydown", (e) => {
     const tag = document.activeElement?.tagName;
     const isTyping = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
     if (e.key === "Escape") {
+      if (els.bibtexModal && !els.bibtexModal.hidden) {
+        els.bibtexModal.hidden = true;
+        return;
+      }
+      if (els.addModal && !els.addModal.hidden) {
+        els.addModal.hidden = true;
+        return;
+      }
       if (isTyping) {
         document.activeElement.blur();
         return;
       }
       let changed = false;
-      if (state.selectedNodeKey !== null) {
-        state.selectedNodeKey = null;
+      if (state.selectedNodeKeys.size > 0) {
+        state.selectedNodeKeys.clear();
         updateInspector();
         changed = true;
       }
@@ -1791,8 +1724,6 @@ function setupCanvasInteractions() {
         changed = true;
       }
       if (changed) refreshSidebarFromSnapshot();
-    } else if (e.key === "3" && !isTyping && !e.ctrlKey && !e.metaKey && !e.altKey) {
-      set3DMode(!state.is3D);
     }
   });
 
@@ -1885,67 +1816,558 @@ function setupCanvasInteractions() {
     els.canvasWrap.classList.remove("dragover");
     const { files, fromFolder } = await extractFilesFromDataTransfer(e.dataTransfer);
     if (files.length > 0) {
-      ingestUploadedFilesIntoCurrentGraph(files, state.isSampleGraph, fromFolder);
+      ingestUploadedFilesIntoCurrentGraph(files, state.isDefaultVault, fromFolder);
     }
   });
 }
 
 // ============================================================
-// PDF Client-Side Extraction (Lazy PDF.js with Line Reconstruction)
+// PDF Client-Side Extraction
+// Tier 1: PDF.js v4 with CORS-safe Blob Worker & gap-aware line reconstruction
+// Tier 2: Built-in pure-JS FlateDecode + ToUnicode CMap + BT..ET offline parser
+// Tier 3: Raw ASCII text fallback
 // ============================================================
 
-let pdfJsPromise = null;
+const PDFJS_CDNS = [
+  {
+    lib: "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.2.67/pdf.min.mjs",
+    worker: "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.2.67/pdf.worker.min.mjs",
+  },
+  {
+    lib: "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.2.67/build/pdf.min.mjs",
+    worker: "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.2.67/build/pdf.worker.min.mjs",
+  },
+  {
+    lib: "https://unpkg.com/pdfjs-dist@4.2.67/build/pdf.min.mjs",
+    worker: "https://unpkg.com/pdfjs-dist@4.2.67/build/pdf.worker.min.mjs",
+  },
+];
+
+let pdfJsLoadPromise = null;
+let pdfJsWorkerConfigured = false;
+
 async function getPdfJsLib() {
   if (window.pdfjsLib) return window.pdfjsLib;
-  if (!pdfJsPromise) {
-    pdfJsPromise = Promise.race([
-      import("https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.2.67/pdf.min.mjs"),
-      new Promise((_, reject) => setTimeout(() => reject(new Error("PDF.js timeout")), 6000)),
-    ]).catch(() => null);
+  if (!pdfJsLoadPromise) {
+    pdfJsLoadPromise = (async () => {
+      for (const cdn of PDFJS_CDNS) {
+        try {
+          const mod = await Promise.race([
+            import(cdn.lib),
+            new Promise((_, reject) => setTimeout(() => reject(new Error("PDF.js timeout")), 8000)),
+          ]);
+          if (mod && typeof mod.getDocument === "function") {
+            await configurePdfJsWorker(mod, cdn.worker);
+            return mod;
+          }
+        } catch {}
+      }
+      return null;
+    })();
   }
-  return pdfJsPromise;
+  return pdfJsLoadPromise;
+}
+
+async function configurePdfJsWorker(pdfjs, workerUrl) {
+  if (pdfJsWorkerConfigured || !pdfjs?.GlobalWorkerOptions) return;
+  // Fetch worker source and wrap in a same-origin Blob URL for workerSrc (NOT workerPort,
+  // because PDF.js destroys workerPort on pdf.destroy(), breaking every PDF after the first!).
+  try {
+    const resp = await Promise.race([
+      fetch(workerUrl),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("worker fetch timeout")), 7000)),
+    ]);
+    if (resp && resp.ok) {
+      const code = await resp.text();
+      const blob = new Blob([code], { type: "text/javascript" });
+      pdfjs.GlobalWorkerOptions.workerSrc = URL.createObjectURL(blob);
+      pdfJsWorkerConfigured = true;
+      return;
+    }
+  } catch {}
+  try {
+    const shim = new Blob([`import "${workerUrl}";`], { type: "text/javascript" });
+    pdfjs.GlobalWorkerOptions.workerSrc = URL.createObjectURL(shim);
+    pdfJsWorkerConfigured = true;
+    return;
+  } catch {}
+  try {
+    pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
+    pdfJsWorkerConfigured = true;
+  } catch {}
+}
+
+function normalizeLigaturesJs(text) {
+  return String(text || "")
+    .replace(/\uFB00/g, "ff")
+    .replace(/\uFB01/g, "fi")
+    .replace(/\uFB02/g, "fl")
+    .replace(/\uFB03/g, "ffi")
+    .replace(/\uFB04/g, "ffl")
+    .replace(/\uFB05/g, "st")
+    .replace(/\uFB06/g, "st");
+}
+
+function groupItemsIntoLines(items) {
+  if (!items.length) return [];
+  // Sort top-to-bottom (descending PDF Y), then left-to-right (ascending X)
+  const sorted = items.slice().sort((a, b) => {
+    const dy = b.y - a.y;
+    const tol = Math.max(2.5, Math.min(a.fs, b.fs) * 0.35);
+    if (Math.abs(dy) > tol) return dy;
+    return a.x - b.x;
+  });
+
+  const rows = [];
+  let curRow = [sorted[0]];
+  let rowY = sorted[0].y;
+  let rowFs = sorted[0].fs;
+
+  for (let i = 1; i < sorted.length; i++) {
+    const it = sorted[i];
+    const tol = Math.max(2.6, Math.min(rowFs, it.fs) * 0.42);
+    if (Math.abs(it.y - rowY) <= tol) {
+      curRow.push(it);
+    } else {
+      rows.push(curRow);
+      curRow = [it];
+      rowY = it.y;
+      rowFs = it.fs;
+    }
+  }
+  rows.push(curRow);
+
+  const lines = [];
+  for (const row of rows) {
+    row.sort((a, b) => a.x - b.x);
+    let line = "";
+    let prevEndX = null;
+    for (const it of row) {
+      const s = it.str;
+      if (!s) continue;
+      if (line.length > 0 && prevEndX !== null) {
+        const gap = it.x - prevEndX;
+        const needsSpace =
+          !line.endsWith(" ") &&
+          !s.startsWith(" ") &&
+          gap > Math.max(1.1, it.fs * 0.16);
+        line += needsSpace ? " " + s : s;
+      } else {
+        line += s;
+      }
+      prevEndX = it.x + Math.max(it.w, s.length * it.fs * 0.35);
+    }
+    const trimmed = line.trim();
+    if (trimmed) lines.push(trimmed);
+  }
+  return lines;
+}
+
+function reconstructPdfJsPageLines(rawItems, pageWidth = 612) {
+  const items = [];
+  for (const it of rawItems || []) {
+    const str = normalizeLigaturesJs(typeof it.str === "string" ? it.str : "");
+    if (!str) continue;
+    const tr = Array.isArray(it.transform) ? it.transform : null;
+    const x = tr ? tr[4] : 0;
+    const y = tr ? tr[5] : 0;
+    const fs = tr ? Math.max(6, Math.hypot(tr[0], tr[1]) || Math.abs(tr[3]) || 10) : 10;
+    const w = typeof it.width === "number" && it.width >= 0 ? it.width : 0;
+    items.push({ str, x, y, fs, w });
+  }
+  if (items.length === 0) return "";
+
+  // Detect 2-column academic layout cleanly: if many items sit strictly on the left half
+  // and many on the right half with a clean vertical gutter near the midpoint, read Left
+  // column top-to-bottom BEFORE Right column top-to-bottom!
+  const midX = pageWidth * 0.5;
+  const gutter = Math.max(14, pageWidth * 0.025);
+  const fullWidth = [];
+  const leftCol = [];
+  const rightCol = [];
+
+  for (const it of items) {
+    const endX = it.x + it.w;
+    if (it.x < midX - gutter && endX > midX + gutter) {
+      fullWidth.push(it);
+    } else if (endX <= midX + gutter * 0.5) {
+      leftCol.push(it);
+    } else if (it.x >= midX - gutter * 0.5) {
+      rightCol.push(it);
+    } else {
+      fullWidth.push(it);
+    }
+  }
+
+  const isTwoColumn =
+    leftCol.length >= 12 &&
+    rightCol.length >= 12 &&
+    fullWidth.length < (leftCol.length + rightCol.length) * 0.28;
+
+  if (!isTwoColumn) {
+    return groupItemsIntoLines(items).join("\n");
+  }
+
+  // Keep full-width header lines (above column top) first, then Left col, then Right col, then full-width footer
+  const colTopY = Math.max(
+    ...leftCol.map((i) => i.y),
+    ...rightCol.map((i) => i.y)
+  );
+  const colBotY = Math.min(
+    ...leftCol.map((i) => i.y),
+    ...rightCol.map((i) => i.y)
+  );
+  const topSpan = fullWidth.filter((i) => i.y > colTopY - 4);
+  const midSpan = fullWidth.filter((i) => i.y <= colTopY - 4 && i.y >= colBotY + 4);
+  const botSpan = fullWidth.filter((i) => i.y < colBotY + 4);
+
+  const out = [];
+  if (topSpan.length) out.push(...groupItemsIntoLines(topSpan), "");
+  out.push(...groupItemsIntoLines(leftCol.concat(midSpan)));
+  out.push("");
+  out.push(...groupItemsIntoLines(rightCol));
+  if (botSpan.length) out.push("", ...groupItemsIntoLines(botSpan));
+  return out.join("\n");
+}
+
+async function inflatePdfStreamBytes(raw) {
+  if (typeof DecompressionStream !== "function") return null;
+  let end = raw.length;
+  while (end > 0 && (raw[end - 1] === 10 || raw[end - 1] === 13)) end--;
+  if (end === 0) return null;
+  const u8 = raw.subarray(0, end);
+  for (const fmt of ["deflate", "deflate-raw"]) {
+    const chunks = [];
+    try {
+      const ds = new DecompressionStream(fmt);
+      const writer = ds.writable.getWriter();
+      const writeP = writer.write(u8).then(() => writer.close()).catch(() => {});
+      const reader = ds.readable.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) chunks.push(value);
+        }
+      } catch {}
+      await writeP;
+    } catch {}
+    const total = chunks.reduce((a, b) => a + b.length, 0);
+    if (total > 0) {
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) {
+        out.set(c, off);
+        off += c.length;
+      }
+      return out;
+    }
+  }
+  return null;
+}
+
+function decodeHexToUnicode(hex) {
+  const clean = hex.replace(/\s+/g, "");
+  let s = "";
+  for (let i = 0; i + 3 < clean.length; i += 4) {
+    s += String.fromCharCode(parseInt(clean.slice(i, i + 4), 16));
+  }
+  if (!s && clean.length >= 2) {
+    for (let i = 0; i + 1 < clean.length; i += 2) {
+      s += String.fromCharCode(parseInt(clean.slice(i, i + 2), 16));
+    }
+  }
+  return s;
+}
+
+function parsePdfToUnicodeCMap(text, cmap) {
+  const bfchar = /beginbfchar([\s\S]*?)endbfchar/g;
+  let m;
+  while ((m = bfchar.exec(text))) {
+    const pairRe = /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g;
+    let p;
+    while ((p = pairRe.exec(m[1]))) {
+      const v = decodeHexToUnicode(p[2]);
+      if (v) cmap.set(p[1].toUpperCase(), v);
+    }
+  }
+  const bfrange = /beginbfrange([\s\S]*?)endbfrange/g;
+  while ((m = bfrange.exec(text))) {
+    const lineRe = /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(?:<([0-9A-Fa-f]+)>|\[([^\]]+)\])/g;
+    let r;
+    while ((r = lineRe.exec(m[1]))) {
+      const start = parseInt(r[1], 16);
+      const end = parseInt(r[2], 16);
+      const hexLen = r[1].length;
+      if (end - start > 512) continue;
+      if (r[3]) {
+        let base = parseInt(r[3], 16);
+        for (let c = start; c <= end; c++, base++) {
+          cmap.set(c.toString(16).toUpperCase().padStart(hexLen, "0"), String.fromCharCode(base));
+        }
+      } else if (r[4]) {
+        const vals = Array.from(r[4].matchAll(/<([0-9A-Fa-f]+)>/g)).map((x) => decodeHexToUnicode(x[1]));
+        for (let c = start, idx = 0; c <= end && idx < vals.length; c++, idx++) {
+          cmap.set(c.toString(16).toUpperCase().padStart(hexLen, "0"), vals[idx]);
+        }
+      }
+    }
+  }
+}
+
+function decodePdfLiteralStr(str, cmap) {
+  let out = "";
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (ch === "\\" && i + 1 < str.length) {
+      const next = str[++i];
+      if (next === "n") { out += "\n"; continue; }
+      if (next === "r") { out += "\r"; continue; }
+      if (next === "t") { out += "\t"; continue; }
+      if (next === "b" || next === "f") continue;
+      if (next === "\r" || next === "\n") {
+        if (next === "\r" && str[i + 1] === "\n") i++;
+        continue;
+      }
+      if (next >= "0" && next <= "7") {
+        let oct = next;
+        if (i + 1 < str.length && str[i + 1] >= "0" && str[i + 1] <= "7") oct += str[++i];
+        if (i + 1 < str.length && str[i + 1] >= "0" && str[i + 1] <= "7") oct += str[++i];
+        const code = parseInt(oct, 8);
+        const mapped = cmap.get(code.toString(16).toUpperCase().padStart(2, "0"));
+        out += mapped || (code >= 32 && code < 127 ? String.fromCharCode(code) : " ");
+        continue;
+      }
+      out += next;
+      continue;
+    }
+    const code = ch.charCodeAt(0);
+    if (code >= 32 && code < 127) out += ch;
+    else {
+      const mapped = cmap.get(code.toString(16).toUpperCase().padStart(2, "0"));
+      if (mapped) out += mapped;
+    }
+  }
+  return out;
+}
+
+function decodePdfHexStr(hex, cmap) {
+  const clean = hex.replace(/\s+/g, "").toUpperCase();
+  if (!clean) return "";
+  if (clean.length % 4 === 0 && cmap.size > 0) {
+    let tmp = "";
+    let matched4 = 0;
+    for (let i = 0; i < clean.length; i += 4) {
+      const tok = clean.slice(i, i + 4);
+      if (cmap.has(tok)) {
+        tmp += cmap.get(tok);
+        matched4++;
+      }
+    }
+    if (matched4 * 2 >= clean.length / 4) return tmp;
+  }
+  let out = "";
+  for (let i = 0; i + 1 < clean.length; i += 2) {
+    const tok = clean.slice(i, i + 2);
+    if (cmap.has(tok)) out += cmap.get(tok);
+    else {
+      const code = parseInt(tok, 16);
+      if (code >= 32 && code < 127) out += String.fromCharCode(code);
+    }
+  }
+  return out;
+}
+
+function extractTextFromPdfContentStream(s, cmap) {
+  const lines = [];
+  let cur = "";
+  let prevTmY = null;
+  const flush = () => {
+    if (cur.trim()) lines.push(cur.trim());
+    cur = "";
+  };
+
+  const btRe = /BT([\s\S]*?)ET/g;
+  let bm;
+  while ((bm = btRe.exec(s))) {
+    const body = bm[1];
+    let i = 0;
+    const len = body.length;
+    const nums = [];
+    while (i < len) {
+      const c = body[i];
+      if (c <= " ") { i++; continue; }
+      if (c === "(") {
+        let depth = 1, j = i + 1;
+        while (j < len && depth > 0) {
+          if (body[j] === "\\") { j += 2; continue; }
+          if (body[j] === "(") depth++;
+          else if (body[j] === ")") depth--;
+          j++;
+        }
+        cur += decodePdfLiteralStr(body.slice(i + 1, j - 1), cmap);
+        i = j;
+        continue;
+      }
+      if (c === "<" && body[i + 1] !== "<") {
+        const end = body.indexOf(">", i + 1);
+        if (end === -1) break;
+        cur += decodePdfHexStr(body.slice(i + 1, end), cmap);
+        i = end + 1;
+        continue;
+      }
+      if (c === "[") {
+        let j = i + 1;
+        while (j < len && body[j] !== "]") {
+          const ch = body[j];
+          if (ch === "(") {
+            let depth = 1, k = j + 1;
+            while (k < len && depth > 0) {
+              if (body[k] === "\\") { k += 2; continue; }
+              if (body[k] === "(") depth++;
+              else if (body[k] === ")") depth--;
+              k++;
+            }
+            cur += decodePdfLiteralStr(body.slice(j + 1, k - 1), cmap);
+            j = k;
+          } else if (ch === "<") {
+            const end = body.indexOf(">", j + 1);
+            if (end === -1) break;
+            cur += decodePdfHexStr(body.slice(j + 1, end), cmap);
+            j = end + 1;
+          } else if (ch === "-" || (ch >= "0" && ch <= "9") || ch === ".") {
+            let k = j + 1;
+            while (k < len && ((body[k] >= "0" && body[k] <= "9") || body[k] === ".")) k++;
+            const val = parseFloat(body.slice(j, k));
+            if (val < -130 && cur && !cur.endsWith(" ")) cur += " ";
+            j = k;
+          } else {
+            j++;
+          }
+        }
+        i = j + 1;
+        continue;
+      }
+      let j = i;
+      while (j < len && body[j] > " " && !"()<>[]/%".includes(body[j])) j++;
+      if (j === i) { i++; continue; }
+      const tok = body.slice(i, j);
+      const num = Number(tok);
+      if (!Number.isNaN(num)) {
+        nums.push(num);
+        if (nums.length > 8) nums.shift();
+      } else {
+        if (tok === "T*" || tok === "'" || tok === "\"") {
+          flush();
+        } else if (tok === "Td" || tok === "TD") {
+          const dy = nums.length >= 1 ? nums[nums.length - 1] : 0;
+          const dx = nums.length >= 2 ? nums[nums.length - 2] : 0;
+          if (Math.abs(dy) > 4.5) flush();
+          else if (dx > 8 && cur && !cur.endsWith(" ")) cur += " ";
+        } else if (tok === "Tm" && nums.length >= 6) {
+          const ty = nums[nums.length - 1];
+          const tx = nums[nums.length - 2];
+          if (prevTmY !== null && Math.abs(ty - prevTmY) > 4.5) flush();
+          else if (prevTmY !== null && tx > 0 && cur && !cur.endsWith(" ")) {
+            // Keep characters on the same baseline together without breaking into 1-char lines
+          }
+          prevTmY = ty;
+        }
+        nums.length = 0;
+      }
+      i = j;
+    }
+    flush();
+  }
+  return normalizeLigaturesJs(lines.join("\n"));
+}
+
+async function extractPdfTextOfflineFlate(buf) {
+  const bytes = new Uint8Array(buf);
+  const latin = new TextDecoder("latin1").decode(bytes);
+  const rawStreams = [];
+  let pos = 0;
+  let streamCount = 0;
+  while (streamCount < 500) {
+    const sIdx = latin.indexOf("stream", pos);
+    if (sIdx === -1) break;
+    let start = sIdx + 6;
+    if (bytes[start] === 13 && bytes[start + 1] === 10) start += 2;
+    else if (bytes[start] === 10) start += 1;
+    else { pos = sIdx + 6; continue; }
+    const eIdx = latin.indexOf("endstream", start);
+    if (eIdx === -1) break;
+    streamCount++;
+    const dictBefore = latin.slice(Math.max(0, sIdx - 420), sIdx);
+    if (
+      !dictBefore.includes("/DCTDecode") &&
+      !dictBefore.includes("/JPXDecode") &&
+      !dictBefore.includes("/JBIG2Decode")
+    ) {
+      const slice = bytes.subarray(start, eIdx);
+      let decoded = null;
+      if (dictBefore.includes("/FlateDecode")) {
+        const inf = await inflatePdfStreamBytes(slice);
+        if (inf) decoded = new TextDecoder("latin1").decode(inf);
+      } else if (slice.length < 2_000_000) {
+        decoded = latin.slice(start, eIdx);
+      }
+      if (decoded) rawStreams.push(decoded);
+    }
+    pos = eIdx + 9;
+  }
+
+  // Only merge 4-hex-digit CID mappings into cmap (never let conflicting 2-digit custom font maps
+  // overwrite standard ASCII literal strings!).
+  const cmap = new Map();
+  for (const s of rawStreams) {
+    if (s.includes("beginbfchar") || s.includes("beginbfrange")) {
+      const tmp = new Map();
+      parsePdfToUnicodeCMap(s, tmp);
+      for (const [k, v] of tmp.entries()) {
+        if (k.length === 4 && !cmap.has(k)) cmap.set(k, v);
+      }
+    }
+  }
+  const parts = [];
+  for (const s of rawStreams) {
+    if (s.includes("BT") && s.includes("ET") && (s.includes("Tj") || s.includes("TJ"))) {
+      const t = extractTextFromPdfContentStream(s, cmap);
+      if (t.trim()) parts.push(t);
+    }
+  }
+  return parts.join("\n\n");
 }
 
 async function extractTextFromPdfFile(file) {
   const buf = await file.arrayBuffer();
+
+  // Tier 1: PDF.js v4 with same-origin Blob workerSrc, timeout guard, & 2-column line reconstruction
   const pdfjs = await getPdfJsLib();
   if (pdfjs) {
     let pdf = null;
     try {
-      // Pass a cloned Uint8Array with disableWorker:true to avoid ArrayBuffer detachment & cross-origin worker SecurityError
       const copy = new Uint8Array(buf.slice(0));
-      pdf = await pdfjs.getDocument({ data: copy, disableWorker: true }).promise;
+      const loadingTask = pdfjs.getDocument({
+        data: copy,
+        useSystemFonts: true,
+        disableFontFace: true,
+      });
+      pdf = await Promise.race([
+        loadingTask.promise,
+        new Promise((_, reject) => setTimeout(() => reject(new Error("PDF parse timeout")), 15000)),
+      ]);
       let fullText = "";
-      const maxPages = Math.min(pdf.numPages, 40);
+      const maxPages = Math.min(pdf.numPages, 80);
       for (let p = 1; p <= maxPages; p++) {
         const page = await pdf.getPage(p);
+        const vp = page.getViewport({ scale: 1.0 });
         const tc = await page.getTextContent();
-        let pageLines = [];
-        let curLine = "";
-        let prevY = null;
-        for (const it of tc.items || []) {
-          const str = typeof it.str === "string" ? it.str : "";
-          const y = Array.isArray(it.transform) ? it.transform[5] : prevY;
-          if (prevY !== null && y !== null && Math.abs(y - prevY) > 3.2) {
-            if (curLine.trim()) pageLines.push(curLine.trim());
-            curLine = str;
-          } else {
-            curLine += curLine && str && !curLine.endsWith(" ") && !str.startsWith(" ") ? " " + str : str;
-          }
-          if (it.hasEOL) {
-            if (curLine.trim()) pageLines.push(curLine.trim());
-            curLine = "";
-            prevY = null;
-          } else {
-            prevY = y;
-          }
-        }
-        if (curLine.trim()) pageLines.push(curLine.trim());
-        fullText += pageLines.join("\n") + "\n\n";
+        fullText += reconstructPdfJsPageLines(tc.items, vp?.width || 612) + "\n\n";
       }
       if (fullText.trim().length > 40) return fullText;
     } catch {
-      // Fall through to raw ASCII byte scan
+      // Fall through cleanly to built-in offline FlateDecode PDF extractor
     } finally {
       if (pdf) {
         try {
@@ -1954,10 +2376,21 @@ async function extractTextFromPdfFile(file) {
       }
     }
   }
-  // Fallback ASCII string extraction from untouched `buf`
+
+  // Tier 2: Built-in pure-JS FlateDecode + BT..ET extractor (100% offline fallback)
+  try {
+    const offlineText = await extractPdfTextOfflineFlate(buf);
+    if (offlineText.trim().length > 40) return offlineText;
+  } catch {}
+
+  // Tier 3: Raw ASCII string fallback for uncompressed/exotic PDFs
   const raw = new TextDecoder("latin1").decode(new Uint8Array(buf));
   const chunks = raw.match(/[\x20-\x7E]{6,}/g) || [];
-  return chunks.join("\n");
+  const fallback = chunks.join("\n");
+  if (fallback.trim().length < 40) {
+    showToast(`"${file.name}" appears to be a scanned image PDF with no extractable text.`);
+  }
+  return fallback;
 }
 
 // ============================================================
@@ -1994,7 +2427,7 @@ async function streamRemoteRefs(refs, depth = 1) {
 
   // Never leave stale search dimming active when adding new papers
   clearFocusQuery();
-  state.isSampleGraph = false;
+  state.isDefaultVault = false;
   if (refs.length === 1) {
     ensureSinglePaperSourcesVisible();
   }
@@ -2178,17 +2611,13 @@ async function streamCitationDepth(targetDepth, seedWorksInput = null, existingS
               if (visited.has(id)) continue;
               visited.add(id);
               nextFrontier.push(w);
-              // Resolve citation titles for intermediate hops; at the deepest hop, keep only resolved cross-links to avoid raw "W..." leaf stubs
-              const isLeafDepth = d === targetDepth;
-              const payload = await convertWorkToPaperPayload(w, id, signal, !isLeafDepth);
+              // Assign explicit depth = d - 1 (at d=2: upgrades Direct Sources on Level 1 and adds Level 2 sources;
+              // at d=3: upgrades Level 2 papers and adds Level 3 sources, etc.)
+              const refLimit = d >= 3 ? 8 : 12;
+              const payload = await convertWorkToPaperPayload(w, id, signal, true, refLimit);
               if (signal.aborted) return;
               const { _rawWork, ...wasmPayload } = payload;
-              if (isLeafDepth) {
-                wasmPayload.links = wasmPayload.links.filter((l) => {
-                  const targetId = l.target.replace(/^oa:/i, "");
-                  return visited.has(targetId) || l.target.startsWith("doi:");
-                });
-              }
+              wasmPayload.depth = d - 1;
               state.wasm.addRemotePaper(wasmPayload);
               streamed++;
               setSnapshot(state.wasm.getSnapshot());
@@ -2259,43 +2688,168 @@ function exportPngImage() {
 // UI Bindings & Upload Studio
 // ============================================================
 
+const IGNORED_FOLDER_SEGMENTS = new Set([
+  ".git",
+  ".obsidian",
+  ".trash",
+  ".vscode",
+  "node_modules",
+  "__macosx",
+]);
+
+function getUploadPath(file) {
+  return String(file?._relPath || file?.webkitRelativePath || file?.name || "")
+    .replace(/\\/g, "/")
+    .replace(/^\/+/, "");
+}
+
+function isHiddenOrIgnoredPath(relPath) {
+  const parts = String(relPath || "").split("/");
+  return parts.some((seg) => !seg || seg.startsWith(".") || IGNORED_FOLDER_SEGMENTS.has(seg.toLowerCase()));
+}
+
 function isSupportedUploadFile(file) {
+  const rel = getUploadPath(file);
+  if (isHiddenOrIgnoredPath(rel)) return false;
   const lower = String(file?.name || "").toLowerCase();
   return (
     lower.endsWith(".pdf") ||
     lower.endsWith(".md") ||
     lower.endsWith(".markdown") ||
-    lower.endsWith(".bib")
+    lower.endsWith(".bib") ||
+    lower.endsWith(".json")
   );
 }
 
-function filterSupportedFiles(files) {
+function filterSupportedFiles(files, fromFolder = false) {
   const valid = [];
   const rejected = [];
   for (const f of files) {
     if (isSupportedUploadFile(f)) valid.push(f);
     else rejected.push(f.name);
   }
-  if (rejected.length > 0) {
+  if (fromFolder) {
+    if (valid.length === 0) {
+      showToast("No supported .pdf, .md, .bib, or .json files found in that folder.");
+    }
+  } else if (rejected.length > 0) {
     showToast(
-      `Skipped unsupported file${rejected.length === 1 ? "" : "s"} (${rejected.slice(0, 3).join(", ")}). Supported: .pdf, .md, .bib`
+      `Skipped unsupported file${rejected.length === 1 ? "" : "s"} (${rejected.slice(0, 3).join(", ")}). Supported: .pdf, .md, .bib, .json`
     );
   }
   return valid;
 }
 
-function renderFileChips() {
-  els.fileChips.innerHTML = "";
-  state.pendingFiles.forEach((f, idx) => {
+async function readDirectoryEntriesRecursive(dirEntry, prefix = "") {
+  const reader = dirEntry.createReader();
+  const entries = [];
+  // FileSystemDirectoryReader.readEntries returns at most ~100 entries per call; loop until empty
+  while (true) {
+    const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+    if (!batch || batch.length === 0) break;
+    entries.push(...batch);
+  }
+
+  const out = [];
+  for (const entry of entries) {
+    const name = entry.name || "";
+    if (!name || name.startsWith(".") || IGNORED_FOLDER_SEGMENTS.has(name.toLowerCase())) {
+      continue;
+    }
+    const rel = prefix ? `${prefix}/${name}` : name;
+    if (entry.isDirectory) {
+      const sub = await readDirectoryEntriesRecursive(entry, rel);
+      out.push(...sub);
+    } else if (entry.isFile) {
+      const file = await new Promise((resolve) => entry.file(resolve, () => resolve(null)));
+      if (file) {
+        try {
+          Object.defineProperty(file, "_relPath", { value: rel, configurable: true });
+        } catch {
+          file._relPath = rel;
+        }
+        out.push(file);
+      }
+    }
+  }
+  return out;
+}
+
+async function extractFilesFromDataTransfer(dt) {
+  if (!dt) return { files: [], fromFolder: false };
+  const items = Array.from(dt.items || []);
+  const entries = items
+    .map((it) => (typeof it.webkitGetAsEntry === "function" ? it.webkitGetAsEntry() : null))
+    .filter(Boolean);
+
+  if (entries.length > 0) {
+    const hasDir = entries.some((en) => en.isDirectory);
+    const collected = [];
+    for (const entry of entries) {
+      if (entry.isDirectory) {
+        if (!entry.name.startsWith(".") && !IGNORED_FOLDER_SEGMENTS.has(entry.name.toLowerCase())) {
+          const sub = await readDirectoryEntriesRecursive(entry, entry.name);
+          collected.push(...sub);
+        }
+      } else if (entry.isFile) {
+        const file = await new Promise((resolve) => entry.file(resolve, () => resolve(null)));
+        if (file) collected.push(file);
+      }
+    }
+    return { files: collected, fromFolder: hasDir };
+  }
+
+  return { files: Array.from(dt.files || []), fromFolder: false };
+}
+
+function renderCompactChips(container, files, onRemoveSingle, onClearAll) {
+  container.innerHTML = "";
+  if (files.length === 0) return;
+
+  if (files.length > 8) {
+    const topFolders = new Set(
+      files
+        .map((f) => {
+          const p = getUploadPath(f);
+          return p.includes("/") ? p.split("/")[0] : null;
+        })
+        .filter(Boolean)
+    );
+    const label =
+      topFolders.size === 1
+        ? `📁 ${Array.from(topFolders)[0]} (${files.length} files)`
+        : `📁 ${files.length} files selected`;
     const chip = document.createElement("span");
     chip.className = "file-chip";
-    chip.innerHTML = `<span>${escapeHtml(f.name)}</span><button title="Remove">✕</button>`;
-    chip.querySelector("button").addEventListener("click", () => {
+    chip.innerHTML = `<span>${escapeHtml(label)}</span><button type="button" title="Clear all">✕</button>`;
+    chip.querySelector("button").addEventListener("click", onClearAll);
+    container.appendChild(chip);
+    return;
+  }
+
+  files.forEach((f, idx) => {
+    const chip = document.createElement("span");
+    chip.className = "file-chip";
+    const display = getUploadPath(f);
+    chip.innerHTML = `<span>${escapeHtml(display)}</span><button type="button" title="Remove">✕</button>`;
+    chip.querySelector("button").addEventListener("click", () => onRemoveSingle(idx));
+    container.appendChild(chip);
+  });
+}
+
+function renderFileChips() {
+  renderCompactChips(
+    els.fileChips,
+    state.pendingFiles,
+    (idx) => {
       state.pendingFiles.splice(idx, 1);
       renderFileChips();
-    });
-    els.fileChips.appendChild(chip);
-  });
+    },
+    () => {
+      state.pendingFiles = [];
+      renderFileChips();
+    }
+  );
 }
 
 function pushConfig(partial) {
@@ -2314,20 +2868,21 @@ function setSidebarOpen(open) {
 }
 
 function renderPromptAttachments() {
-  els.promptAttachments.innerHTML = "";
   els.promptAttachments.hidden = state.promptFiles.length === 0;
   els.btnCenterClear.hidden =
     els.centerSearchInput.value.trim().length === 0 && state.promptFiles.length === 0;
-  state.promptFiles.forEach((f, idx) => {
-    const chip = document.createElement("span");
-    chip.className = "file-chip";
-    chip.innerHTML = `<span>${escapeHtml(f.name)}</span><button type="button" title="Remove">✕</button>`;
-    chip.querySelector("button").addEventListener("click", () => {
+  renderCompactChips(
+    els.promptAttachments,
+    state.promptFiles,
+    (idx) => {
       state.promptFiles.splice(idx, 1);
       renderPromptAttachments();
-    });
-    els.promptAttachments.appendChild(chip);
-  });
+    },
+    () => {
+      state.promptFiles = [];
+      renderPromptAttachments();
+    }
+  );
 }
 
 function autoResizePromptInput() {
@@ -2359,18 +2914,103 @@ function looksLikePartialDoiOrUrl(q) {
   );
 }
 
-async function ingestUploadedFilesIntoCurrentGraph(rawFiles, replaceExisting = false) {
-  const files = filterSupportedFiles(Array.from(rawFiles || []));
+function syncUiFromConfig(cfg) {
+  if (!cfg || typeof cfg !== "object") return;
+  if (typeof cfg.show_cluster_bubbles === "boolean") els.chkBubbles.checked = cfg.show_cluster_bubbles;
+  if (typeof cfg.include_orphans === "boolean") els.chkOrphans.checked = cfg.include_orphans;
+  if (typeof cfg.include_pdf_sources === "boolean") els.chkPdfSrc.checked = cfg.include_pdf_sources;
+  if (typeof cfg.min_shared_citations === "number") {
+    const v = Math.max(1, Math.min(5, Math.round(cfg.min_shared_citations)));
+    els.rngMinCite.value = String(v);
+    els.valMinCite.textContent = String(v);
+  }
+  if (typeof cfg.max_sources_per_paper === "number" && els.rngMaxSources) {
+    const v = cfg.max_sources_per_paper === 0 ? 31 : Math.max(1, Math.min(30, Math.round(cfg.max_sources_per_paper)));
+    els.rngMaxSources.value = String(v);
+    if (els.valMaxSources) els.valMaxSources.textContent = v >= 31 ? "All" : String(v);
+  }
+  if (typeof cfg.spread === "number") {
+    els.rngSpread.value = String(cfg.spread);
+    els.valSpread.textContent = cfg.spread.toFixed(2);
+  }
+  if (typeof cfg.looseness === "number") {
+    els.rngLooseness.value = String(cfg.looseness);
+    els.valLooseness.textContent = cfg.looseness.toFixed(2);
+  }
+  if (typeof cfg.cluster_strength === "number") {
+    els.rngCluster.value = String(cfg.cluster_strength);
+    els.valCluster.textContent = cfg.cluster_strength.toFixed(2);
+  }
+  if (typeof cfg.color_mode === "string") {
+    els.selColor.value = cfg.color_mode;
+  }
+  if (typeof cfg.research_mode === "boolean") {
+    state.studioMode = cfg.research_mode ? "research" : "obsidian";
+    els.modeResearch?.classList.toggle("active", cfg.research_mode);
+    els.modeObsidian?.classList.toggle("active", !cfg.research_mode);
+  }
+}
+
+function importStateJsonText(jsonText, sourceLabel = "state.json", isDefault = false) {
+  const res = state.wasm.importState(jsonText);
+  if (!res.ok) {
+    showToast(`Failed to import "${sourceLabel}": ${res.error}`);
+    return false;
+  }
+  state.isDefaultVault = isDefault;
+  state.highlightedClusterLabel = null;
+  state.selectedNodeKeys.clear();
+  state.seededWorks.clear();
+  clearFocusQuery();
+  syncUiFromConfig(res.config);
+  setSnapshot(state.wasm.getSnapshot());
+  fitToView();
+  refreshSidebarFromSnapshot();
+  if (!isDefault) {
+    const s = state.snap?.stats;
+    showToast(
+      `Imported "${sourceLabel}" (${s?.visible_nodes || 0} nodes, ${s?.visible_edges || 0} links)`,
+      "info"
+    );
+  }
+  return true;
+}
+
+async function ingestUploadedFilesIntoCurrentGraph(rawFiles, replaceExisting = false, fromFolder = false) {
+  const files = filterSupportedFiles(Array.from(rawFiles || []), fromFolder);
   if (files.length === 0) return;
+
+  // If a JSON state snapshot / custom map file was uploaded, import it directly!
+  const jsonFile = files.find((f) => f.name.toLowerCase().endsWith(".json"));
+  if (jsonFile && files.length === 1) {
+    abortActiveFetch();
+    setLoading(true, "Importing JSON graph state…", jsonFile.name, false);
+    try {
+      const text = await jsonFile.text();
+      importStateJsonText(text, jsonFile.name, false);
+    } catch (err) {
+      showToast(`Failed to read "${jsonFile.name}": ${err?.message || "unexpected error"}`);
+    } finally {
+      setLoading(false);
+    }
+    return;
+  }
+
+  const docFiles = files.filter((f) => !f.name.toLowerCase().endsWith(".json"));
+  if (docFiles.length === 0) return;
 
   abortActiveFetch();
   const gen = ++state.loadGen;
   clearFocusQuery();
 
-  const isResearch =
-    state.studioMode === "research" ||
-    files.some((f) => f.name.toLowerCase().endsWith(".pdf") || f.name.toLowerCase().endsWith(".bib"));
-  state.isSampleGraph = false;
+  const hasPdfOrBib = docFiles.some((f) => {
+    const l = f.name.toLowerCase();
+    return l.endsWith(".pdf") || l.endsWith(".bib");
+  });
+  const isResearch = fromFolder
+    ? hasPdfOrBib
+    : state.studioMode === "research" || hasPdfOrBib;
+  state.isDefaultVault = false;
 
   if (replaceExisting) {
     state.wasm.clearVault(isResearch);
@@ -2384,41 +3024,64 @@ async function ingestUploadedFilesIntoCurrentGraph(rawFiles, replaceExisting = f
       min_shared_citations: 1,
     });
     state.highlightedClusterLabel = null;
-    state.selectedNodeKey = null;
+    state.selectedNodeKeys.clear();
     state.seededWorks.clear();
-  } else if (files.length === 1) {
+  } else {
     ensureSinglePaperSourcesVisible();
   }
 
-  setLoading(true, "Processing documents…", `Reading ${files.length} file${files.length === 1 ? "" : "s"}`, false);
+  const prevCitations = state.snap?.stats?.visible_citations || 0;
+  const prevEdges = state.snap?.stats?.visible_edges || 0;
+  let pdfCount = 0;
+
+  setLoading(true, "Processing documents…", `Reading ${docFiles.length} file${docFiles.length === 1 ? "" : "s"}`, false);
   try {
-    for (let i = 0; i < files.length; i++) {
+    for (let i = 0; i < docFiles.length; i++) {
       if (state.loadGen !== gen) return;
-      const f = files[i];
-      setLoading(true, `Processing file ${i + 1}/${files.length}…`, f.name, false);
+      const f = docFiles[i];
+      const relPath = getUploadPath(f);
+      setLoading(true, `Processing file ${i + 1}/${docFiles.length}…`, relPath, false);
       try {
         const lower = f.name.toLowerCase();
         if (lower.endsWith(".pdf")) {
+          pdfCount++;
           const text = await extractTextFromPdfFile(f);
           if (state.loadGen !== gen) return;
-          state.wasm.addPdfText(f.name, text);
+          state.wasm.addPdfText(relPath, text);
         } else if (lower.endsWith(".bib")) {
           const text = await f.text();
           if (state.loadGen !== gen) return;
-          state.wasm.addBibtex(f.name, text);
+          state.wasm.addBibtex(relPath, text);
         } else {
           const text = await f.text();
           if (state.loadGen !== gen) return;
-          state.wasm.addMarkdown(f.name, text, isResearch);
+          state.wasm.addMarkdown(relPath, text, isResearch);
         }
         setSnapshot(state.wasm.getSnapshot());
         refreshSidebarFromSnapshot();
       } catch (err) {
-        showToast(`Failed to parse "${f.name}": ${err?.message || "unexpected format"}`);
+        showToast(`Failed to parse "${relPath}": ${err?.message || "unexpected format"}`);
       }
     }
     if (state.loadGen === gen) {
       fitToView();
+      const s = state.snap?.stats;
+      const addedSources = replaceExisting
+        ? (s?.visible_citations || 0)
+        : Math.max(0, (s?.visible_citations || 0) - prevCitations);
+      const addedLinks = replaceExisting
+        ? (s?.visible_edges || 0)
+        : Math.max(0, (s?.visible_edges || 0) - prevEdges);
+      if (pdfCount > 0 && addedSources === 0) {
+        showToast(
+          `Loaded ${pdfCount} PDF${pdfCount === 1 ? "" : "s"}, but no bibliography references were detected (may be a scanned/non-reference PDF).`
+        );
+      } else {
+        showToast(
+          `Loaded ${docFiles.length} file${docFiles.length === 1 ? "" : "s"} — ${addedSources > 0 ? `${addedSources} cited sources` : `${addedLinks} links`} extracted.`,
+          "info"
+        );
+      }
     }
   } finally {
     if (state.loadGen === gen) {
@@ -2431,11 +3094,10 @@ async function handleCenterSearchSubmit(rawQuery) {
   const attached = state.promptFiles.slice();
   const q = rawQuery.trim();
 
-  // If files were attached via the paperclip icon: replace initial sample graph, or append to user's graph
   if (attached.length > 0) {
     state.promptFiles = [];
     renderPromptAttachments();
-    await ingestUploadedFilesIntoCurrentGraph(attached, state.isSampleGraph);
+    await ingestUploadedFilesIntoCurrentGraph(attached, state.isDefaultVault);
     if (!q) return;
   }
 
@@ -2459,7 +3121,7 @@ async function handleCenterSearchSubmit(rawQuery) {
     return;
   }
 
-  // 2. Check if it matches any node already in the graph (unless user holds Shift or starts with "find:" / "add:")
+  // 2. Check if it matches any node already in the graph (unless user starts with "find:" / "add:")
   const forceRemote = /^(?:find|add|fetch):/i.test(q);
   const cleanQuery = forceRemote ? q.replace(/^(?:find|add|fetch):/i, "").trim() : q;
   if (!forceRemote) {
@@ -2497,7 +3159,7 @@ async function handleCenterSearchSubmit(rawQuery) {
       const payload = await convertWorkToPaperPayload(work, cleanQuery, controller.signal, true);
       if (!controller.signal.aborted) {
         const { _rawWork, ...wasmPayload } = payload;
-        state.isSampleGraph = false;
+        state.isDefaultVault = false;
         ensureSinglePaperSourcesVisible();
         state.seededWorks.set(payload.id, _rawWork);
         state.wasm.addRemotePaper(wasmPayload);
@@ -2508,7 +3170,8 @@ async function handleCenterSearchSubmit(rawQuery) {
         // Focus the newly fetched paper cleanly
         const added = (state.snap?.nodes || []).find((n) => n.rel_path === `remote/${payload.id}`);
         if (added) {
-          state.selectedNodeKey = added.key || String(added.id);
+          state.selectedNodeKeys.clear();
+          state.selectedNodeKeys.add(added.key || String(added.id));
         }
         fitToView();
         refreshSidebarFromSnapshot();
@@ -2526,6 +3189,258 @@ async function handleCenterSearchSubmit(rawQuery) {
   }
 }
 
+// ============================================================
+// Linked Citations (.bib) & Obsidian Notes (.md) Export Modal
+// Supports single-node, Shift+click multi-select, and full graph
+// ============================================================
+
+function isBibSourceEntry(entry) {
+  if (!entry) return false;
+  if (entry.kind === "Citation" || entry.kind === "Url") return true;
+  if (entry.is_source_note) return true;
+  return Boolean(entry.doi || entry.arxiv || (entry.authors && entry.authors.length > 0));
+}
+
+function computeLinkedScopeKeys(entries, selectedKeys) {
+  const byKey = new Map(entries.map((e) => [e.node_key, e]));
+  const result = new Set();
+  const directSourceKeys = new Set();
+
+  for (const sk of selectedKeys) {
+    result.add(sk);
+    const entry = byKey.get(sk);
+    if (!entry) continue;
+    if (isBibSourceEntry(entry)) {
+      directSourceKeys.add(sk);
+    }
+    for (const dst of entry.links_to_keys || []) {
+      result.add(dst);
+      const dstEntry = byKey.get(dst);
+      if (!dstEntry) continue;
+      if (isBibSourceEntry(dstEntry)) {
+        directSourceKeys.add(dst);
+      }
+      // Traverse 2-hop wikilink -> #source / DOI / arXiv / URL so selecting an Obsidian note
+      // surfaces BibTeX sources referenced through linked notes & #source wrapper notes!
+      for (const sub of dstEntry.links_to_keys || []) {
+        const subEntry = byKey.get(sub);
+        if (!subEntry) continue;
+        if (dstEntry.is_source_note && subEntry.kind !== "Note") {
+          result.add(sub);
+          if (isBibSourceEntry(subEntry)) directSourceKeys.add(sub);
+        } else if (isBibSourceEntry(subEntry)) {
+          result.add(sub);
+        }
+      }
+    }
+    for (const src of entry.linked_from_keys || []) {
+      result.add(src);
+    }
+  }
+  return { scopeKeys: result, directSourceKeys };
+}
+
+function getScopedBibEntries() {
+  if (state.bibScope === "selected" && state.selectedNodeKeys.size > 0) {
+    return state.bibEntries.filter((e) => state.selectedNodeKeys.has(e.node_key));
+  }
+  if (state.bibScope === "linked" && state.bibScopeKeys) {
+    return state.bibEntries.filter((e) => state.bibScopeKeys.has(e.node_key));
+  }
+  return state.bibEntries;
+}
+
+function getFilteredBibEntries() {
+  const q = state.bibSearchQuery.trim().toLowerCase();
+  return getScopedBibEntries().filter((e) => {
+    if (state.bibFilterKind !== "all" && e.kind !== state.bibFilterKind) return false;
+    if (!q) return true;
+    return (
+      e.title.toLowerCase().includes(q) ||
+      e.citekey.toLowerCase().includes(q) ||
+      (e.doi && e.doi.toLowerCase().includes(q)) ||
+      (e.arxiv && e.arxiv.toLowerCase().includes(q)) ||
+      (e.tags || []).some((t) => t.toLowerCase().includes(q.replace(/^#/, ""))) ||
+      (e.authors || []).some((a) => a.toLowerCase().includes(q)) ||
+      (e.referenced_by || []).some((r) => r.toLowerCase().includes(q))
+    );
+  });
+}
+
+function updateExportModalPreviewAndCount() {
+  const scoped = getScopedBibEntries();
+  const total = scoped.length;
+  const activeSelectedKeys = new Set(
+    scoped.filter((e) => state.bibSelectedKeys.has(e.node_key)).map((e) => e.node_key)
+  );
+  if (els.bibSelectedCount) {
+    els.bibSelectedCount.textContent = `${activeSelectedKeys.size} / ${total}`;
+  }
+  const isMd = state.bibFormat === "md";
+  if (els.bibPreviewSummary) {
+    els.bibPreviewSummary.innerHTML = isMd
+      ? "Preview generated Obsidian <code>.md</code> output"
+      : "Preview generated <code>.bib</code> output";
+  }
+  if (els.btnBibCopy) {
+    els.btnBibCopy.textContent = isMd ? "Copy Markdown" : "Copy BibTeX";
+  }
+  if (els.btnBibDownload) {
+    els.btnBibDownload.textContent = isMd ? "Download linked-notes.md" : "Download references.bib";
+  }
+  if (els.bibPreview && state.wasm) {
+    if (activeSelectedKeys.size === 0) {
+      els.bibPreview.textContent = isMd ? "<!-- No entries selected. -->" : "% No sources selected.";
+    } else {
+      els.bibPreview.textContent = isMd
+        ? state.wasm.exportObsidianMd(activeSelectedKeys)
+        : state.wasm.exportBibtex(activeSelectedKeys);
+    }
+  }
+}
+
+function renderBibtexModalList() {
+  if (!els.bibEntryList) return;
+  const filtered = getFilteredBibEntries();
+  els.bibEntryList.innerHTML = "";
+  if (filtered.length === 0) {
+    els.bibEntryList.innerHTML = `<div class="bib-empty">${
+      state.bibEntries.length === 0
+        ? "No sources or notes found in the current graph yet."
+        : "No items match your current filter."
+    }</div>`;
+    updateExportModalPreviewAndCount();
+    return;
+  }
+
+  for (const entry of filtered) {
+    const row = document.createElement("label");
+    row.className = "bib-row";
+    const checked = state.bibSelectedKeys.has(entry.node_key);
+    const kindLabel =
+      entry.kind === "Citation"
+        ? "Source"
+        : entry.kind === "Url"
+          ? "URL"
+          : entry.kind === "UnresolvedNote"
+            ? "Linked File"
+            : state.snap?.stats?.research_mode
+              ? "Paper"
+              : "Note";
+    const metaParts = [kindLabel];
+    if (entry.authors?.length) metaParts.push(entry.authors.slice(0, 2).join(", "));
+    if (entry.year) metaParts.push(entry.year);
+    if (entry.doi) metaParts.push(`DOI:${entry.doi}`);
+    else if (entry.arxiv) metaParts.push(`arXiv:${entry.arxiv}`);
+    else if (entry.tags?.length) metaParts.push(entry.tags.slice(0, 3).map((t) => `#${t}`).join(" "));
+    const refsHtml = entry.referenced_by?.length
+      ? `<div class="bib-row-refs">Referenced by: ${escapeHtml(entry.referenced_by.slice(0, 4).join(", "))}${
+          entry.referenced_by.length > 4 ? ` (+${entry.referenced_by.length - 4} more)` : ""
+        }</div>`
+      : "";
+    const badgeRight = state.bibFormat === "md"
+      ? `[[${escapeHtml(entry.title)}]]`
+      : `@${escapeHtml(entry.citekey)}`;
+
+    row.innerHTML = `
+      <input type="checkbox" ${checked ? "checked" : ""} />
+      <div class="bib-row-main">
+        <div class="bib-row-top">
+          <span class="bib-row-title">${escapeHtml(entry.title)}</span>
+          <span class="bib-row-key">${badgeRight}</span>
+        </div>
+        <div class="bib-row-meta">${escapeHtml(metaParts.join(" • "))}</div>
+        ${refsHtml}
+      </div>
+    `;
+    const cb = row.querySelector("input");
+    cb.addEventListener("change", () => {
+      if (cb.checked) state.bibSelectedKeys.add(entry.node_key);
+      else state.bibSelectedKeys.delete(entry.node_key);
+      updateExportModalPreviewAndCount();
+    });
+    els.bibEntryList.appendChild(row);
+  }
+  updateExportModalPreviewAndCount();
+}
+
+function applyScopeDefaultChecks() {
+  const scoped = getScopedBibEntries();
+  const isResearch = Boolean(state.snap?.stats?.research_mode);
+
+  if (state.bibScope === "selected") {
+    state.bibSelectedKeys = new Set(scoped.map((e) => e.node_key));
+    return;
+  }
+
+  if (state.bibScope === "linked") {
+    if (isResearch) {
+      // Research mode: ONLY directly selected/added papers ON by default; parsed cited sources stay OFF unless checked
+      state.bibSelectedKeys = new Set(
+        scoped
+          .filter((e) => state.selectedNodeKeys.has(e.node_key))
+          .map((e) => e.node_key)
+      );
+    } else {
+      // Obsidian mode: ONLY direct BibTeX sources resolved from the selected notes' [[wikilinks]] ON by default;
+      // other linked concept notes & indirect sources stay OFF unless the user turns them on
+      const directSet = state.bibDirectSourceKeys || new Set();
+      state.bibSelectedKeys = new Set(
+        scoped
+          .filter((e) => directSet.has(e.node_key))
+          .map((e) => e.node_key)
+      );
+    }
+    return;
+  }
+
+  // Entire Graph: ONLY direct papers added (research mode) or direct #source/DOI entries (Obsidian mode) ON by default
+  state.bibSelectedKeys = new Set(
+    scoped.filter((e) => e.default_selected).map((e) => e.node_key)
+  );
+}
+
+function openExportModal(preferredFormat = null) {
+  if (!state.wasm || !els.bibtexModal) return;
+  state.bibEntries = state.wasm.getBibtexEntries();
+  const hasSelection = state.selectedNodeKeys.size > 0;
+  if (hasSelection) {
+    const { scopeKeys, directSourceKeys } = computeLinkedScopeKeys(
+      state.bibEntries,
+      state.selectedNodeKeys
+    );
+    state.bibScopeKeys = scopeKeys;
+    state.bibDirectSourceKeys = directSourceKeys;
+    state.bibScope = "linked";
+    if (els.bibScopePills) els.bibScopePills.hidden = false;
+  } else {
+    state.bibScopeKeys = null;
+    state.bibDirectSourceKeys = null;
+    state.bibScope = "all";
+    if (els.bibScopePills) els.bibScopePills.hidden = true;
+  }
+
+  // Always default to BibTeX (.bib) unless caller explicitly chose another format
+  state.bibFormat = preferredFormat || "bib";
+  state.bibFilterKind = "all";
+  state.bibSearchQuery = "";
+  if (els.bibSearchInput) els.bibSearchInput.value = "";
+  els.bibScopePills?.querySelectorAll(".mode-pill").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.scope === state.bibScope);
+  });
+  els.bibFormatPills?.querySelectorAll(".mode-pill").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.format === state.bibFormat);
+  });
+  els.bibKindPills?.querySelectorAll(".mode-pill").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.kind === "all");
+  });
+
+  applyScopeDefaultChecks();
+  els.bibtexModal.hidden = false;
+  renderBibtexModalList();
+  els.bibSearchInput?.focus();
+}
+
 function wireControls() {
   // Collapsible toolbar controls (starts collapsed by default)
   els.btnToggleSidebar.addEventListener("click", () => {
@@ -2533,8 +3448,13 @@ function wireControls() {
     setSidebarOpen(isCollapsed);
   });
   els.btnCloseSidebar.addEventListener("click", () => setSidebarOpen(false));
+  els.btnMultiSelect?.addEventListener("click", () => {
+    state.multiSelectMode = !state.multiSelectMode;
+    updateMultiSelectButton();
+  });
   els.btnClearSelection.addEventListener("click", () => {
-    state.selectedNodeKey = null;
+    state.selectedNodeKeys.clear();
+    state.multiSelectMode = false;
     updateInspector();
   });
 
@@ -2543,15 +3463,21 @@ function wireControls() {
     new ResizeObserver(() => resizeCanvas()).observe(els.canvasWrap);
   }
 
-  // Sticky bottom Claude-style prompt bar & paperclip attachment
+  // Sticky bottom Claude-style prompt bar, instant file & folder upload
   els.btnCenterUpload.addEventListener("click", () => els.centerFileInput.click());
-  els.centerFileInput.addEventListener("change", () => {
-    const files = filterSupportedFiles(Array.from(els.centerFileInput.files || []));
+  els.btnCenterFolder?.addEventListener("click", () => els.centerFolderInput.click());
+  els.centerFileInput.addEventListener("change", async () => {
+    const files = filterSupportedFiles(Array.from(els.centerFileInput.files || []), false);
     els.centerFileInput.value = "";
     if (files.length > 0) {
-      state.promptFiles.push(...files);
-      renderPromptAttachments();
-      els.centerSearchInput.focus();
+      await ingestUploadedFilesIntoCurrentGraph(files, state.isDefaultVault, false);
+    }
+  });
+  els.centerFolderInput?.addEventListener("change", async () => {
+    const files = filterSupportedFiles(Array.from(els.centerFolderInput.files || []), true);
+    els.centerFolderInput.value = "";
+    if (files.length > 0) {
+      await ingestUploadedFilesIntoCurrentGraph(files, state.isDefaultVault, true);
     }
   });
   els.centerSearchForm.addEventListener("dragover", (e) => {
@@ -2561,13 +3487,13 @@ function wireControls() {
   els.centerSearchForm.addEventListener("dragleave", () => {
     els.centerSearchForm.classList.remove("dragover");
   });
-  els.centerSearchForm.addEventListener("drop", (e) => {
+  els.centerSearchForm.addEventListener("drop", async (e) => {
     e.preventDefault();
     els.centerSearchForm.classList.remove("dragover");
-    const files = filterSupportedFiles(Array.from(e.dataTransfer.files || []));
+    const { files: dropped, fromFolder } = await extractFilesFromDataTransfer(e.dataTransfer);
+    const files = filterSupportedFiles(dropped, fromFolder);
     if (files.length > 0) {
-      state.promptFiles.push(...files);
-      renderPromptAttachments();
+      await ingestUploadedFilesIntoCurrentGraph(files, state.isDefaultVault, fromFolder);
     }
   });
   els.centerSearchInput.addEventListener("input", () => {
@@ -2599,34 +3525,6 @@ function wireControls() {
   els.centerSearchForm.addEventListener("submit", (e) => {
     e.preventDefault();
     handleCenterSearchSubmit(els.centerSearchInput.value);
-  });
-
-  // Generate fresh random Distributed Systems paper graph
-  els.btnShuffle.addEventListener("click", () => {
-    abortActiveFetch();
-    setLoading(false);
-    const seed = Math.floor(Math.random() * 1_000_000_000) + 1;
-    state.wasm.initDemo(seed);
-    state.isSampleGraph = true;
-    state.highlightedClusterLabel = null;
-    state.selectedNodeKey = null;
-    state.seededWorks.clear();
-    clearFocusQuery();
-    els.centerSearchInput.value = "";
-    autoResizePromptInput();
-    els.btnCenterClear.hidden = state.promptFiles.length === 0;
-    els.rngDepth.value = "1";
-    els.valDepth.textContent = "1";
-    els.rngMinCite.value = "1";
-    els.valMinCite.textContent = "1";
-    setSnapshot(state.wasm.getSnapshot());
-    fitToView();
-    refreshSidebarFromSnapshot();
-  });
-
-  els.btnResetSample.addEventListener("click", () => {
-    els.btnShuffle.click();
-    window.scrollTo({ top: 0, behavior: "smooth" });
   });
 
   // Focus researcher / paper
@@ -2686,6 +3584,178 @@ function wireControls() {
     setLoading(false);
   });
 
+  // Export modal bindings (Quill FAB, sidebar button, scope/format/filter switches)
+  els.btnOpenBibtex?.addEventListener("click", () => openExportModal());
+  els.btnExportCitationsSidebar?.addEventListener("click", () => openExportModal());
+  els.btnCloseBibtex?.addEventListener("click", () => { els.bibtexModal.hidden = true; });
+  els.bibtexModal?.addEventListener("click", (e) => {
+    if (e.target === els.bibtexModal) els.bibtexModal.hidden = true;
+  });
+  els.bibScopePills?.addEventListener("click", (e) => {
+    const btn = e.target.closest(".mode-pill");
+    if (!btn) return;
+    state.bibScope = btn.dataset.scope || "all";
+    els.bibScopePills.querySelectorAll(".mode-pill").forEach((b) => {
+      b.classList.toggle("active", b === btn);
+    });
+    applyScopeDefaultChecks();
+    renderBibtexModalList();
+  });
+  els.bibFormatPills?.addEventListener("click", (e) => {
+    const btn = e.target.closest(".mode-pill");
+    if (!btn) return;
+    state.bibFormat = btn.dataset.format || "bib";
+    els.bibFormatPills.querySelectorAll(".mode-pill").forEach((b) => {
+      b.classList.toggle("active", b === btn);
+    });
+    renderBibtexModalList();
+  });
+  els.bibSearchInput?.addEventListener("input", () => {
+    state.bibSearchQuery = els.bibSearchInput.value;
+    renderBibtexModalList();
+  });
+  els.bibKindPills?.addEventListener("click", (e) => {
+    const btn = e.target.closest(".mode-pill");
+    if (!btn) return;
+    state.bibFilterKind = btn.dataset.kind || "all";
+    els.bibKindPills.querySelectorAll(".mode-pill").forEach((b) => {
+      b.classList.toggle("active", b === btn);
+    });
+    renderBibtexModalList();
+  });
+  els.btnBibSelectAll?.addEventListener("click", () => {
+    for (const e of getFilteredBibEntries()) state.bibSelectedKeys.add(e.node_key);
+    renderBibtexModalList();
+  });
+  els.btnBibSelectNone?.addEventListener("click", () => {
+    for (const e of getFilteredBibEntries()) state.bibSelectedKeys.delete(e.node_key);
+    renderBibtexModalList();
+  });
+  const getActiveExportKeys = () => {
+    const scoped = getScopedBibEntries();
+    return new Set(scoped.filter((e) => state.bibSelectedKeys.has(e.node_key)).map((e) => e.node_key));
+  };
+  els.btnBibCopy?.addEventListener("click", async () => {
+    const activeKeys = getActiveExportKeys();
+    if (activeKeys.size === 0) {
+      showToast("Select at least one entry to copy.");
+      return;
+    }
+    const isMd = state.bibFormat === "md";
+    const text = isMd
+      ? state.wasm.exportObsidianMd(activeKeys)
+      : state.wasm.exportBibtex(activeKeys);
+    try {
+      await navigator.clipboard.writeText(text);
+      const prev = els.btnBibCopy.textContent;
+      els.btnBibCopy.textContent = "Copied!";
+      setTimeout(() => { els.btnBibCopy.textContent = prev; }, 1400);
+    } catch {
+      showToast(`Clipboard copy failed — use Download instead.`);
+    }
+  });
+  els.btnBibDownload?.addEventListener("click", () => {
+    const activeKeys = getActiveExportKeys();
+    if (activeKeys.size === 0) {
+      showToast("Select at least one entry to export.");
+      return;
+    }
+    const isMd = state.bibFormat === "md";
+    const text = isMd
+      ? state.wasm.exportObsidianMd(activeKeys)
+      : state.wasm.exportBibtex(activeKeys);
+    triggerDownload(
+      new Blob([text], { type: isMd ? "text/markdown;charset=utf-8" : "application/x-bibtex;charset=utf-8" }),
+      isMd ? "linked-notes.md" : "references.bib"
+    );
+    els.bibtexModal.hidden = true;
+  });
+
+  // ============================================================
+  // Bottom-Right "+" Button -> Quick-Add Sources / Notes Modal
+  // ============================================================
+  const renderAddModalChips = () => {
+    if (!els.addFileChips) return;
+    renderCompactChips(
+      els.addFileChips,
+      state.addModalFiles,
+      (idx) => {
+        state.addModalFiles.splice(idx, 1);
+        renderAddModalChips();
+      },
+      () => {
+        state.addModalFiles = [];
+        renderAddModalChips();
+      }
+    );
+  };
+
+  const openAddModal = () => {
+    if (!els.addModal) return;
+    state.addModalFiles = [];
+    renderAddModalChips();
+    if (els.addRefsTextarea) els.addRefsTextarea.value = "";
+    if (els.chkAddReplace) els.chkAddReplace.checked = false;
+    els.addModal.hidden = false;
+  };
+
+  els.btnOpenAddModal?.addEventListener("click", openAddModal);
+  els.btnCloseAdd?.addEventListener("click", () => { els.addModal.hidden = true; });
+  els.btnCancelAdd?.addEventListener("click", () => { els.addModal.hidden = true; });
+  els.addModal?.addEventListener("click", (e) => {
+    if (e.target === els.addModal) els.addModal.hidden = true;
+  });
+  els.btnAddPickFiles?.addEventListener("click", () => els.addFileInput?.click());
+  els.btnAddPickFolder?.addEventListener("click", () => els.addFolderInput?.click());
+  els.addFileInput?.addEventListener("change", () => {
+    const valid = filterSupportedFiles(Array.from(els.addFileInput.files || []), false);
+    els.addFileInput.value = "";
+    if (valid.length > 0) {
+      state.addModalFiles.push(...valid);
+      renderAddModalChips();
+    }
+  });
+  els.addFolderInput?.addEventListener("change", () => {
+    const valid = filterSupportedFiles(Array.from(els.addFolderInput.files || []), true);
+    els.addFolderInput.value = "";
+    if (valid.length > 0) {
+      state.addModalFiles.push(...valid);
+      renderAddModalChips();
+    }
+  });
+  els.btnConfirmAdd?.addEventListener("click", async () => {
+    const files = state.addModalFiles.slice();
+    const refs = (els.addRefsTextarea?.value || "")
+      .split(/[\n,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const replace = Boolean(els.chkAddReplace?.checked);
+
+    if (files.length === 0 && refs.length === 0) {
+      showToast("Pick at least one file/folder or paste a DOI/URL to add.");
+      return;
+    }
+
+    els.addModal.hidden = true;
+    state.addModalFiles = [];
+    renderAddModalChips();
+
+    if (files.length > 0) {
+      const fromFolder = files.some((f) => getUploadPath(f).includes("/"));
+      await ingestUploadedFilesIntoCurrentGraph(files, replace || state.isDefaultVault, fromFolder);
+    } else if (replace) {
+      state.wasm.clearVault(true);
+      state.isDefaultVault = false;
+      state.highlightedClusterLabel = null;
+      state.selectedNodeKeys.clear();
+      state.seededWorks.clear();
+    }
+
+    if (refs.length > 0) {
+      await streamRemoteRefs(refs, parseInt(els.rngDepth?.value || "1", 10) || 1);
+    }
+  });
+
   // Display checkboxes
   els.chkBubbles.addEventListener("change", () => pushConfig({ show_cluster_bubbles: els.chkBubbles.checked }));
   els.chkLabels.addEventListener("change", () => { state.showLabels = els.chkLabels.checked; });
@@ -2719,6 +3789,12 @@ function wireControls() {
     els.valMinCite.textContent = String(v);
     pushConfig({ min_shared_citations: v });
   });
+  els.rngMaxSources?.addEventListener("input", () => {
+    const raw = parseInt(els.rngMaxSources.value, 10);
+    const cap = raw >= 31 ? 0 : raw;
+    if (els.valMaxSources) els.valMaxSources.textContent = cap === 0 ? "All" : String(cap);
+    pushConfig({ max_sources_per_paper: cap });
+  });
 
   // Toolbar actions
   els.btnFit.addEventListener("click", fitToView);
@@ -2730,15 +3806,31 @@ function wireControls() {
     zoomAround(state.viewW * 0.5, state.viewH * 0.5, 1 / 1.25);
   });
 
-  // Exports (respect user's Show Labels toggle)
+  // Exports & Lossless JSON State Import/Export
   els.btnExportSvg.addEventListener("click", () => {
     const svg = state.wasm.exportSvg(1800, 1200, state.showLabels);
     triggerDownload(new Blob([svg], { type: "image/svg+xml;charset=utf-8" }), "knowledge-graph.svg");
   });
   els.btnExportPng.addEventListener("click", exportPngImage);
-  els.btnExportCsv.addEventListener("click", () => {
-    const csv = state.wasm.exportCsv();
-    triggerDownload(new Blob([csv], { type: "text/csv;charset=utf-8" }), "knowledge-graph.csv");
+  els.btnExportState?.addEventListener("click", () => {
+    const json = state.wasm.exportState();
+    triggerDownload(
+      new Blob([json], { type: "application/json;charset=utf-8" }),
+      "knowledge-graph-state.json"
+    );
+    showToast("Exported lossless graph state to knowledge-graph-state.json", "info");
+  });
+  els.btnImportState?.addEventListener("click", () => els.stateImportInput?.click());
+  els.stateImportInput?.addEventListener("change", async () => {
+    const file = els.stateImportInput.files?.[0];
+    els.stateImportInput.value = "";
+    if (!file) return;
+    try {
+      const text = await file.text();
+      importStateJsonText(text, file.name, false);
+    } catch (err) {
+      showToast(`Failed to read "${file.name}": ${err?.message || "unexpected error"}`);
+    }
   });
 
   // Upload Studio mode switch
@@ -2750,15 +3842,25 @@ function wireControls() {
   els.modeResearch.addEventListener("click", () => setStudioMode("research"));
   els.modeObsidian.addEventListener("click", () => setStudioMode("obsidian"));
 
-  // File dropzone
+  // File & folder dropzone
   els.btnBrowse.addEventListener("click", () => els.fileInput.click());
+  els.btnBrowseFolder?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    els.folderInput.click();
+  });
   els.dropzone.addEventListener("click", (e) => {
-    if (e.target !== els.btnBrowse) els.fileInput.click();
+    if (e.target !== els.btnBrowse && e.target !== els.btnBrowseFolder) els.fileInput.click();
   });
   els.fileInput.addEventListener("change", () => {
-    const valid = filterSupportedFiles(Array.from(els.fileInput.files || []));
+    const valid = filterSupportedFiles(Array.from(els.fileInput.files || []), false);
     for (const f of valid) state.pendingFiles.push(f);
     els.fileInput.value = "";
+    renderFileChips();
+  });
+  els.folderInput?.addEventListener("change", () => {
+    const valid = filterSupportedFiles(Array.from(els.folderInput.files || []), true);
+    for (const f of valid) state.pendingFiles.push(f);
+    els.folderInput.value = "";
     renderFileChips();
   });
   els.dropzone.addEventListener("dragover", (e) => {
@@ -2766,10 +3868,11 @@ function wireControls() {
     els.dropzone.classList.add("dragover");
   });
   els.dropzone.addEventListener("dragleave", () => els.dropzone.classList.remove("dragover"));
-  els.dropzone.addEventListener("drop", (e) => {
+  els.dropzone.addEventListener("drop", async (e) => {
     e.preventDefault();
     els.dropzone.classList.remove("dragover");
-    const valid = filterSupportedFiles(Array.from(e.dataTransfer.files || []));
+    const { files: dropped, fromFolder } = await extractFilesFromDataTransfer(e.dataTransfer);
+    const valid = filterSupportedFiles(dropped, fromFolder);
     for (const f of valid) state.pendingFiles.push(f);
     renderFileChips();
   });
@@ -2801,7 +3904,29 @@ function wireControls() {
       .filter(Boolean);
 
     if (state.pendingFiles.length === 0 && refs.length === 0) {
-      showToast("Upload at least one .md/.bib/.pdf file or paste a DOI/URL first.");
+      showToast("Upload at least one .md/.bib/.pdf/.json file or paste a DOI/URL first.");
+      return;
+    }
+
+    // Direct JSON state load if user dropped a single .json file in Upload Studio
+    if (
+      state.pendingFiles.length === 1 &&
+      refs.length === 0 &&
+      state.pendingFiles[0].name.toLowerCase().endsWith(".json")
+    ) {
+      const jf = state.pendingFiles[0];
+      state.pendingFiles = [];
+      renderFileChips();
+      window.scrollTo({ top: 0, behavior: "smooth" });
+      setLoading(true, "Importing JSON graph state…", jf.name, false);
+      try {
+        const text = await jf.text();
+        importStateJsonText(text, jf.name, false);
+      } catch (err) {
+        showToast(`Failed to read "${jf.name}": ${err?.message || "unexpected error"}`);
+      } finally {
+        setLoading(false);
+      }
       return;
     }
 
@@ -2810,9 +3935,14 @@ function wireControls() {
     clearFocusQuery();
     window.scrollTo({ top: 0, behavior: "smooth" });
 
-    const isResearch = state.studioMode === "research" || refs.length > 0;
+    const filesToProcess = state.pendingFiles.filter((f) => !f.name.toLowerCase().endsWith(".json"));
+    const hasPdfOrBib = filesToProcess.some((f) => {
+      const l = f.name.toLowerCase();
+      return l.endsWith(".pdf") || l.endsWith(".bib");
+    });
+    const isResearch = state.studioMode === "research" || refs.length > 0 || hasPdfOrBib;
     const depth = parseInt(els.studioDepth.value, 10) || 1;
-    state.isSampleGraph = false;
+    state.isDefaultVault = false;
     els.chkBubbles.checked = els.studioBubbles.checked;
     els.chkOrphans.checked = !els.studioNoOrphans.checked;
     els.chkPdfSrc.checked = !els.studioNoPdf.checked;
@@ -2821,7 +3951,7 @@ function wireControls() {
     els.rngMinCite.value = "1";
     els.valMinCite.textContent = "1";
 
-    setLoading(true, "Processing uploaded documents…", "Parsing files and building citation graph", false);
+    setLoading(true, "Processing uploaded documents…", "Parsing files and building graph", false);
 
     state.wasm.clearVault(isResearch);
     state.wasm.setConfig({
@@ -2832,19 +3962,18 @@ function wireControls() {
       min_shared_citations: 1,
     });
     state.highlightedClusterLabel = null;
-    state.selectedNodeKey = null;
+    state.selectedNodeKeys.clear();
     state.seededWorks.clear();
 
-    const filesToProcess = state.pendingFiles.slice();
     try {
-      // Parse local files inside WASM
       for (let i = 0; i < filesToProcess.length; i++) {
         if (state.loadGen !== gen) return;
         const f = filesToProcess[i];
+        const relPath = getUploadPath(f);
         setLoading(
           true,
           `Parsing file ${i + 1}/${filesToProcess.length}…`,
-          f.name,
+          relPath,
           false
         );
         try {
@@ -2852,26 +3981,31 @@ function wireControls() {
           if (lower.endsWith(".pdf")) {
             const text = await extractTextFromPdfFile(f);
             if (state.loadGen !== gen) return;
-            state.wasm.addPdfText(f.name, text);
+            state.wasm.addPdfText(relPath, text);
           } else if (lower.endsWith(".bib")) {
             const text = await f.text();
             if (state.loadGen !== gen) return;
-            state.wasm.addBibtex(f.name, text);
+            state.wasm.addBibtex(relPath, text);
           } else {
             const text = await f.text();
             if (state.loadGen !== gen) return;
-            state.wasm.addMarkdown(f.name, text, isResearch);
+            state.wasm.addMarkdown(relPath, text, isResearch);
           }
           setSnapshot(state.wasm.getSnapshot());
           refreshSidebarFromSnapshot();
         } catch (err) {
-          showToast(`Failed to parse "${f.name}": ${err?.message || "unexpected format"}`);
+          showToast(`Failed to parse "${relPath}": ${err?.message || "unexpected format"}`);
         }
       }
 
       if (state.loadGen !== gen) return;
       if (filesToProcess.length > 0) {
         fitToView();
+        const s = state.snap?.stats;
+        showToast(
+          `Built graph from ${filesToProcess.length} file${filesToProcess.length === 1 ? "" : "s"} (${s?.visible_nodes || 0} nodes, ${s?.visible_citations || 0} cited sources).`,
+          "info"
+        );
       }
     } finally {
       if (state.loadGen === gen && refs.length === 0 && !(depth > 1 && isResearch)) {
@@ -2889,19 +4023,22 @@ function wireControls() {
 }
 
 // ============================================================
-// Boot WebAssembly Engine
+// Boot WebAssembly Engine & Load Default Obsidian Vault
 // ============================================================
 
+const ASSET_VER = "20261226b";
+
 async function loadWasmInstance() {
+  const wasmUrl = `./graph_viz_web.wasm?v=${ASSET_VER}`;
   if (WebAssembly.instantiateStreaming) {
     try {
-      const res = await WebAssembly.instantiateStreaming(fetch("./graph_viz_web.wasm"), {});
+      const res = await WebAssembly.instantiateStreaming(fetch(wasmUrl), {});
       return res.instance;
     } catch {
       // Fallback for dev/static servers that serve .wasm with application/octet-stream
     }
   }
-  const resp = await fetch("./graph_viz_web.wasm");
+  const resp = await fetch(wasmUrl);
   if (!resp.ok) throw new Error(`HTTP ${resp.status} loading graph engine`);
   const bytes = await resp.arrayBuffer();
   const res = await WebAssembly.instantiate(bytes, {});
@@ -2911,17 +4048,21 @@ async function loadWasmInstance() {
 async function boot() {
   resizeCanvas();
   window.addEventListener("resize", resizeCanvas);
-  setLoading(true, "Initializing Graph Engine…", "Preparing interactive workspace", false);
+  setLoading(true, "Loading Obsidian Vault…", "Initializing interactive knowledge graph", false);
 
   try {
-    const instance = await loadWasmInstance();
+    const [instance, vaultResp] = await Promise.all([
+      loadWasmInstance(),
+      fetch(`./default-vault.json?v=${ASSET_VER}`),
+    ]);
 
     state.wasm = new WasmGraphClient(instance);
-    const seed = Math.floor(Math.random() * 1_000_000_000) + 1;
-    state.wasm.initDemo(seed);
-    setSnapshot(state.wasm.getSnapshot());
-    fitToView();
-    refreshSidebarFromSnapshot();
+    if (!vaultResp.ok) {
+      throw new Error(`HTTP ${vaultResp.status} loading default-vault.json`);
+    }
+    const vaultJson = await vaultResp.text();
+    importStateJsonText(vaultJson, "default-vault.json", true);
+
     setupCanvasInteractions();
     wireControls();
     setLoading(false);

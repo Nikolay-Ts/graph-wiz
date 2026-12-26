@@ -53,6 +53,10 @@ pub struct Cli {
     #[arg(long = "min-citations", default_value_t = 0)]
     pub min_citations: usize,
 
+    /// (Research mode) Maximum cited sources kept per paper, strictly prioritizing shared sources (0 = unlimited, default = 10)
+    #[arg(long = "max-sources", default_value_t = 10)]
+    pub max_sources: usize,
+
     /// Controls how spread out the graph layout is (default: 1.0, e.g. 0.5 = compact, 2.5 = wide)
     #[arg(short = 's', long = "spread", default_value_t = 1.0)]
     pub spread: f32,
@@ -73,9 +77,17 @@ pub struct Cli {
     #[arg(long = "color-mode", value_enum, default_value_t = ColorMode::Cluster)]
     pub color_mode: ColorMode,
 
-    /// Output file path for static export (.svg or .json)
+    /// Output file path for static export (.svg, .json, .csv, or .bib)
     #[arg(short = 'o', long = "output", default_value = "graph.svg")]
     pub output: PathBuf,
+
+    /// Export all referenced sources & cited documents as a BibTeX (.bib) file (works for both research papers and Markdown notes; defaults to references.bib if no path is given)
+    #[arg(long = "bib", value_name = "BIB_PATH", num_args = 0..=1, default_missing_value = "references.bib")]
+    pub bib: Option<PathBuf>,
+
+    /// Export lossless graph state snapshot (metadata, links, tags, settled positions — no raw note bodies) as JSON for web app import or default vault bundling
+    #[arg(long = "export-state", value_name = "STATE_JSON_PATH")]
+    pub export_state: Option<PathBuf>,
 
     /// Number of layout simulation iterations for static export
     #[arg(long = "iterations", default_value_t = 550)]

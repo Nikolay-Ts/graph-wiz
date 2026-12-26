@@ -40,7 +40,7 @@ jobs:
       - name: Assemble GitHub Pages site
         run: |
           mkdir -p dist
-          cp web/index.html web/styles.css web/app.js dist/
+          cp web/index.html web/styles.css web/app.js web/default-vault.json dist/
           cp target/wasm32-unknown-unknown/release/graph_viz_web.wasm dist/graph_viz_web.wasm
           touch dist/.nojekyll
 

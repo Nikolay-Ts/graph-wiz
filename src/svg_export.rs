@@ -288,7 +288,14 @@ pub fn render_svg_string(
 
         match node.kind {
             NodeKind::Note => {
-                if is_hub {
+                if graph.stats.research_mode {
+                    // Original uploaded/seed paper: distinct crisp outer halo ring
+                    let _ = writeln!(
+                        out,
+                        r##"    <circle cx="{:.1}" cy="{:.1}" r="{:.1}" fill="none" stroke="#e6f2ff" stroke-opacity="0.72" stroke-width="1.6"/>"##,
+                        p[0], p[1], rad + 3.2
+                    );
+                } else if is_hub {
                     let _ = writeln!(
                         out,
                         r#"    <circle cx="{:.1}" cy="{:.1}" r="{:.1}" fill="none" stroke="rgb({r},{g},{b})" stroke-opacity="0.35" stroke-width="1.5"/>"#,
@@ -330,10 +337,17 @@ pub fn render_svg_string(
             }
             NodeKind::Citation => {
                 let pts = hexagon_svg_points(p[0], p[1], rad * 1.15);
-                let _ = writeln!(
-                    out,
-                    r##"    <polygon points="{pts}" fill="rgb({r},{g},{b})" stroke="#0d1117" stroke-width="1.4"{filter_attr}/>"##
-                );
+                if node.in_degree >= 2 {
+                    let _ = writeln!(
+                        out,
+                        r##"    <polygon points="{pts}" fill="rgb({r},{g},{b})" stroke="#0d1117" stroke-width="1.4"{filter_attr}/>"##
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        r##"    <polygon points="{pts}" fill="#171d29" stroke="rgb({r},{g},{b})" stroke-width="1.6" stroke-dasharray="3 2"/>"##
+                    );
+                }
             }
         }
     }

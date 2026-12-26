@@ -751,6 +751,7 @@ mod tests {
             file_path: None,
             target_url: None,
             kind: crate::graph::NodeKind::Note,
+            aliases: Vec::new(),
             authors: Vec::new(),
             tags: Vec::new(),
             cluster_id: 0,

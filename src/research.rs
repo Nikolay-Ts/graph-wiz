@@ -232,6 +232,99 @@ pub fn parse_research_markdown_content(
         );
     }
 
+    // Detect Obsidian #source wrapper notes (e.g. `#source` + `[source](url/doi)` + APA citation or arXiv ID in filename)
+    let is_source_wrapper = note.tags.iter().any(|t| {
+        let l = t.to_ascii_lowercase();
+        l == "source" || l == "sources" || l == "paper" || l == "reference" || l == "literature"
+    }) || note.rel_path.to_ascii_lowercase().contains("/sources/");
+
+    if is_source_wrapper {
+        // 1. Extract bare arXiv ID from filename stem (e.g. "Bullshark_ ... - 2201.05677v3.md")
+        if let Some(arxiv_id) = find_first_arxiv_id(&stem).or_else(|| find_bare_arxiv_id(&stem)) {
+            let key = format!("arxiv:{arxiv_id}");
+            let url = format!("https://arxiv.org/abs/{arxiv_id}");
+            note.aliases.push(key.clone());
+            note.aliases.push(url.clone());
+            self_ids.insert(key);
+            if paper_url.is_none() && note.url.is_none() {
+                paper_url = Some(url);
+            }
+        }
+        // 2. Promote self-DOI / self-URL from explicit `[source](...)` link or bare DOI line in `#source` wrapper body
+        let body_len = body.trim().len();
+        if body_len <= 1800 {
+            let explicit_source_url = note
+                .links
+                .iter()
+                .find(|l| {
+                    l.kind == RawLinkKind::ExternalUrl
+                        && l.display
+                            .as_deref()
+                            .map(|d| {
+                                matches!(
+                                    d.trim().to_ascii_lowercase().as_str(),
+                                    "source" | "paper" | "pdf" | "link" | "doi" | "arxiv"
+                                )
+                            })
+                            .unwrap_or(false)
+                })
+                .map(|l| l.target.clone());
+
+            let wrapper_doi = explicit_source_url
+                .as_deref()
+                .and_then(find_first_doi)
+                .or_else(|| {
+                    body.lines().find_map(|ln| {
+                        let t = ln.trim();
+                        let low = t.to_ascii_lowercase();
+                        if low.starts_with("https://doi.org/")
+                            || low.starts_with("http://doi.org/")
+                            || low.starts_with("doi:")
+                        {
+                            find_first_doi(t)
+                        } else {
+                            None
+                        }
+                    })
+                });
+
+            if let Some(doi) = wrapper_doi {
+                let key = format!("doi:{doi}");
+                let url = format!("https://doi.org/{doi}");
+                note.aliases.push(key.clone());
+                note.aliases.push(url.clone());
+                self_ids.insert(key);
+                if paper_url.is_none() && note.url.is_none() {
+                    paper_url = Some(url);
+                }
+            }
+            if paper_url.is_none() && note.url.is_none() {
+                if let Some(u) = explicit_source_url {
+                    paper_url = Some(u);
+                }
+            }
+            // 3. Parse plain APA/IEEE citation paragraph inside the `#source` wrapper note for authors, year, title & venue
+            if let Some((apa_authors, apa_year, apa_title, apa_venue)) =
+                parse_source_wrapper_citation(body)
+            {
+                if note.authors.is_empty() && !apa_authors.is_empty() {
+                    note.authors = apa_authors;
+                }
+                if paper_year.is_none() {
+                    paper_year = apa_year;
+                }
+                if paper_title.is_none() {
+                    if let Some(t) = apa_title {
+                        paper_title = Some(t);
+                    }
+                }
+                if let Some(v) = apa_venue {
+                    note.tags.push(v);
+                }
+            }
+        }
+    }
+
     if note.url.is_none() {
         note.url = paper_url;
     }
@@ -250,6 +343,8 @@ pub fn parse_research_markdown_content(
         if let Some(ref yr) = paper_year {
             note.aliases.push(format!("ref:{yr}:{slug}"));
         }
+    } else if let Some(ref yr) = paper_year {
+        note.aliases.push(format!("ref:{yr}:source"));
     }
     if let Some(slug) = normalized_title_slug(&stem) {
         note.aliases.push(format!("ref:title:{slug}"));
@@ -341,6 +436,16 @@ pub fn parse_research_pdf_text(text: &str, filename: &str) -> ParsedNote {
     )
 }
 
+fn normalize_pdf_ligatures(text: &str) -> String {
+    text.replace('\u{fb00}', "ff")
+        .replace('\u{fb01}', "fi")
+        .replace('\u{fb02}', "fl")
+        .replace('\u{fb03}', "ffi")
+        .replace('\u{fb04}', "ffl")
+        .replace('\u{fb05}', "st")
+        .replace('\u{fb06}', "st")
+}
+
 fn parse_research_pdf_text_with_meta(
     text: &str,
     stem: &str,
@@ -349,6 +454,8 @@ fn parse_research_pdf_text_with_meta(
     meta_authors: Vec<String>,
     meta_keywords: Vec<String>,
 ) -> ParsedNote {
+    let cleaned_owned = normalize_pdf_ligatures(text);
+    let text = cleaned_owned.as_str();
     let title = meta_title
         .filter(|t| is_plausible_title(t))
         .or_else(|| infer_pdf_title_from_text(text))
@@ -360,7 +467,13 @@ fn parse_research_pdf_text_with_meta(
     let mut links = Vec::new();
     let mut self_ids = HashSet::new();
 
-    let first_chunk: String = text.chars().take(3600).collect();
+    // Never scan past the References heading when inferring the paper's own metadata/self-DOI/arXiv!
+    let norm_for_head = text.replace('\x0c', "\n");
+    let pre_refs_end = references_heading_regex()
+        .find(&norm_for_head)
+        .map(|m| m.start())
+        .unwrap_or(norm_for_head.len());
+    let first_chunk: String = norm_for_head[..pre_refs_end].chars().take(3600).collect();
     if authors.is_empty() {
         infer_pdf_authors_from_text(&first_chunk, &title, &mut authors);
     }
@@ -425,7 +538,7 @@ fn parse_research_pdf_text_with_meta(
     ParsedNote {
         path: PathBuf::new(),
         rel_path,
-        title: truncate_title(&title, 64),
+        title: truncate_title(&title, 160),
         aliases,
         authors,
         tags,
@@ -1108,7 +1221,25 @@ fn extract_references_sections(text: &str) -> Vec<String> {
         }
     }
 
-    let mut sections = Vec::with_capacity(candidates.len());
+    let mut sections = Vec::with_capacity(candidates.len() + 1);
+
+    // 2-column PDF column-order recovery: `pdftotext` sometimes emits the right-column
+    // numbered references (e.g., `[14]..[38]` or `[4]..[17]`) immediately BEFORE the
+    // left-column `References` heading. Recover any contiguous sequential `[N]` block
+    // located right before the first `References` heading in the back 2/3 of the paper.
+    if let Some(&(first_start, _, _)) = candidates.first() {
+        let min_back = floor_char_boundary(&normalized, normalized.len() / 3);
+        if first_start > min_back + 200 {
+            let scan_start = floor_char_boundary(
+                &normalized,
+                first_start.saturating_sub(32_000).max(min_back),
+            );
+            if let Some(pre_slice) = find_preceding_bracket_ref_run(&normalized[scan_start..first_start]) {
+                sections.push(pre_slice.to_string());
+            }
+        }
+    }
+
     for (idx, &(_, end, _)) in candidates.iter().enumerate() {
         let next_start = candidates
             .get(idx + 1)
@@ -1119,6 +1250,58 @@ fn extract_references_sections(text: &str) -> Vec<String> {
         }
     }
     sections
+}
+
+/// Finds a trailing contiguous sequential `[N]` reference block (e.g. `[14]..[38]`)
+/// emitted before a `References` heading due to 2-column PDF stream ordering.
+fn find_preceding_bracket_ref_run(prefix: &str) -> Option<&str> {
+    let re = multiline_bracket_num_regex();
+    let hits: Vec<(usize, u32)> = re
+        .captures_iter(prefix)
+        .filter_map(|cap| {
+            let full = cap.get(0)?;
+            let n = cap.get(1)?.as_str().parse::<u32>().ok()?;
+            if (1..=600).contains(&n) {
+                Some((full.start(), n))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if hits.len() < 3 {
+        return None;
+    }
+
+    // Walk backward from the last hit to find the earliest start of a dense sequential run
+    // ending close to the References heading (within 2,600 chars of the end of prefix).
+    let &(last_pos, _) = hits.last()?;
+    if prefix.len().saturating_sub(last_pos) > 2600 {
+        return None;
+    }
+
+    let mut run_start_idx = hits.len() - 1;
+    let mut seq_links = 0usize;
+    for i in (0..hits.len() - 1).rev() {
+        let (pos_a, n_a) = hits[i];
+        let (pos_b, n_b) = hits[i + 1];
+        let gap = pos_b.saturating_sub(pos_a);
+        let monotonic = n_b > n_a && n_b <= n_a + 6;
+        if monotonic && gap <= 2600 {
+            run_start_idx = i;
+            seq_links += 1;
+        } else {
+            break;
+        }
+    }
+
+    if seq_links >= 2 {
+        let start_pos = hits[run_start_idx].0;
+        let slice = &prefix[start_pos..];
+        if year_regex().find_iter(slice).count() >= 2 {
+            return Some(slice);
+        }
+    }
+    None
 }
 
 fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
@@ -1190,6 +1373,15 @@ fn score_references_window(window: &str) -> i32 {
     }
     if bracket_two_start_regex().is_match(window) {
         score += 20;
+    }
+    // Also recognize 2-column PDFs where the text right after "References" starts at [8], [9], [10]...
+    let seq_brackets: Vec<u32> = multiline_bracket_num_regex()
+        .captures_iter(window)
+        .filter_map(|c| c.get(1)?.as_str().parse::<u32>().ok())
+        .take(12)
+        .collect();
+    if seq_brackets.len() >= 3 && seq_brackets.windows(2).any(|w| w[1] > w[0] && w[1] <= w[0] + 4) {
+        score += 40;
     }
     if dot_one_start_regex().is_match(window) && dot_two_start_regex().is_match(window) {
         score += 35;
@@ -1475,20 +1667,39 @@ enum BibMode {
 }
 
 fn detect_bib_mode(lines: &[&str]) -> BibMode {
-    let non_empty: Vec<&str> = lines
-        .iter()
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty())
-        .collect();
-
-    // 1. Bracketed numeric [1], [2], ...
-    let mut bracks: Vec<u32> = Vec::new();
-    for l in &non_empty {
-        if let Some(n) = parse_numeric_bracket(l) {
-            bracks.push(n);
+    // Only inspect the opening window of the References section so numbered lists or
+    // parenthesized examples inside a later Appendix never hijack bibliography mode!
+    let mut head_non_empty: Vec<&str> = Vec::with_capacity(48);
+    for &raw in lines {
+        let t = raw.trim();
+        if t.is_empty() || is_running_footer_or_header(t) {
+            continue;
+        }
+        if head_non_empty.len() >= 4
+            && is_post_references_stop_heading(t, head_non_empty.last().copied().unwrap_or(""), false)
+        {
+            break;
+        }
+        head_non_empty.push(t);
+        if head_non_empty.len() >= 48 {
+            break;
         }
     }
-    if bracks.len() >= 3 && bracks.iter().any(|&n| n <= 3) {
+    let non_empty = &head_non_empty;
+
+    // 1. Bracketed numeric [1], [2], ... (or 2-column out-of-order [8], [9], [10]...)
+    let mut bracks: Vec<(usize, u32)> = Vec::new();
+    for (idx, l) in non_empty.iter().enumerate() {
+        if let Some(n) = parse_numeric_bracket(l) {
+            bracks.push((idx, n));
+        }
+    }
+    let has_seq_bracks_near_top = bracks
+        .windows(2)
+        .any(|w| w[0].0 < 25 && w[1].1 > w[0].1 && w[1].1 <= w[0].1 + 5);
+    if bracks.len() >= 3
+        && (bracks.iter().any(|&(idx, n)| idx < 20 && n <= 3) || has_seq_bracks_near_top)
+    {
         return BibMode::BracketNumeric;
     }
 
@@ -1502,14 +1713,17 @@ fn detect_bib_mode(lines: &[&str]) -> BibMode {
         return BibMode::BracketAlpha;
     }
 
-    // 3. Inline dot-numbered: "1. Author...", "2. Author..."
-    let mut inline_dots: Vec<u32> = Vec::new();
-    for l in &non_empty {
+    // 3. Inline dot-numbered: "1. Author...", "2. Author..." (must start near the top)
+    let mut inline_dots: Vec<(usize, u32)> = Vec::new();
+    for (idx, l) in non_empty.iter().enumerate() {
         if let Some(n) = parse_inline_dot_number(l) {
-            inline_dots.push(n);
+            inline_dots.push((idx, n));
         }
     }
-    if inline_dots.len() >= 3 && inline_dots.contains(&1) && inline_dots.contains(&2) {
+    if inline_dots.len() >= 3
+        && inline_dots.iter().any(|&(idx, _)| idx < 20)
+        && inline_dots.windows(2).any(|w| w[1].1 == w[0].1 + 1)
+    {
         return BibMode::InlineDotNumeric;
     }
 
@@ -1521,7 +1735,7 @@ fn detect_bib_mode(lines: &[&str]) -> BibMode {
         }
     }
     if standalone_dots.len() >= 3
-        && standalone_dots.iter().any(|&(_, n)| n == 1)
+        && standalone_dots.iter().any(|&(idx, n)| idx < 20 && n == 1)
         && standalone_dots.iter().any(|&(_, n)| n == 2)
     {
         let consecutive_pairs = standalone_dots
@@ -1534,14 +1748,17 @@ fn detect_bib_mode(lines: &[&str]) -> BibMode {
         // Else MDPI detached column -> fall through to Unnumbered (which strips detached numbers & splits bodies)
     }
 
-    // 5. Parenthesized numeric "(1) Author..." or "1) Author..."
-    let mut parens: Vec<u32> = Vec::new();
-    for l in &non_empty {
+    // 5. Parenthesized numeric "(1) Author..." or "1) Author..." (must start near the top)
+    let mut parens: Vec<(usize, u32)> = Vec::new();
+    for (idx, l) in non_empty.iter().enumerate() {
         if let Some(n) = parse_paren_number(l) {
-            parens.push(n);
+            parens.push((idx, n));
         }
     }
-    if parens.len() >= 3 && parens.contains(&1) && parens.contains(&2) {
+    if parens.len() >= 3
+        && parens.iter().any(|&(idx, n)| idx < 20 && n == 1)
+        && parens.iter().any(|&(_, n)| n == 2)
+    {
         return BibMode::ParenNumeric;
     }
 
@@ -1554,14 +1771,14 @@ fn detect_bib_mode(lines: &[&str]) -> BibMode {
         return BibMode::Bulleted;
     }
 
-    // Single or double-item [1] / 1. / - Markdown reference blocks
-    if !bracks.is_empty() {
+    // Single or double-item [1] / 1. / - Markdown reference blocks (only when starting near the top)
+    if bracks.iter().any(|&(idx, n)| idx < 8 && n <= 3) {
         return BibMode::BracketNumeric;
     }
-    if !inline_dots.is_empty() && inline_dots.contains(&1) {
+    if inline_dots.iter().any(|&(idx, n)| idx < 8 && n == 1) {
         return BibMode::InlineDotNumeric;
     }
-    if bullets >= 1 {
+    if bullets >= 1 && non_empty.iter().take(6).any(|l| l.starts_with("- ") || l.starts_with("* ") || l.starts_with("• ")) {
         return BibMode::Bulleted;
     }
 
@@ -1821,34 +2038,9 @@ fn parse_references_block(section: &str, self_ids: &HashSet<String>, links: &mut
                 entries.push(trim_runaway_entry_tail(&current));
             }
         }
-        BibMode::InlineDotNumeric => {
-            let mut current = String::new();
-            let mut last_num: u32 = 0;
-            for &line in &active_lines {
-                if line.is_empty() || is_standalone_page_number(line) {
-                    continue;
-                }
-                if let Some(n) = parse_inline_dot_number(line) {
-                    let valid_next = (last_num == 0 && n <= 5)
-                        || (n > last_num && n <= last_num + 15);
-                    if valid_next {
-                        if !current.is_empty() {
-                            entries.push(trim_runaway_entry_tail(&std::mem::take(&mut current)));
-                        }
-                        last_num = n;
-                        current.push_str(line);
-                        continue;
-                    }
-                }
-                if last_num > 0 && current.len() <= 2200 {
-                    append_ref_line(&mut current, line);
-                }
-            }
-            if !current.is_empty() {
-                entries.push(trim_runaway_entry_tail(&current));
-            }
-        }
-        BibMode::BlockDotNumeric => {
+        BibMode::InlineDotNumeric | BibMode::BlockDotNumeric => {
+            // Handles pure inline ("1. Author"), pure block ("1.\n\nAuthor"), and mixed
+            // Nature/Cell/PLOS pdftotext output where "1.".."9." are standalone and "10. Author" are inline!
             let mut current = String::new();
             let mut last_num: u32 = 0;
             for &line in &active_lines {
@@ -1856,13 +2048,25 @@ fn parse_references_block(section: &str, self_ids: &HashSet<String>, links: &mut
                     continue;
                 }
                 if let Some(n) = parse_standalone_dot_number(line) {
-                    let valid_next = (last_num == 0 && n <= 5)
+                    let valid_next = (last_num == 0 && n <= 60)
                         || (n > last_num && n <= last_num + 15);
                     if valid_next {
                         if !current.is_empty() {
                             entries.push(trim_runaway_entry_tail(&std::mem::take(&mut current)));
                         }
                         last_num = n;
+                        continue;
+                    }
+                }
+                if let Some(n) = parse_inline_dot_number(line) {
+                    let valid_next = (last_num == 0 && n <= 60)
+                        || (n > last_num && n <= last_num + 15);
+                    if valid_next {
+                        if !current.is_empty() {
+                            entries.push(trim_runaway_entry_tail(&std::mem::take(&mut current)));
+                        }
+                        last_num = n;
+                        current.push_str(line);
                         continue;
                     }
                 }
@@ -1964,7 +2168,7 @@ fn parse_references_block(section: &str, self_ids: &HashSet<String>, links: &mut
                     / substantive_paras.len() as f64
             };
 
-            if substantive_paras.len() >= 6 && avg_lines_per_para <= 5.5 {
+            if substantive_paras.len() >= 3 && avg_lines_per_para <= 5.5 {
                 // Blank-line separated bibliography (merge orphan fragments & split any merged multi-entry blocks)
                 for para in paragraphs {
                     if para.len() >= 6 {
@@ -2153,9 +2357,9 @@ fn canonicalize_bib_reference(entry: &str) -> Option<(String, String)> {
 
     let author_hint = extract_first_surname(entry);
     let label = match (author_hint, year) {
-        (Some(surname), Some(yr)) => format!("{surname} ({yr}): {}", truncate_title(&title, 30)),
-        (None, Some(yr)) => format!("({yr}) {}", truncate_title(&title, 34)),
-        _ => truncate_title(&title, 38),
+        (Some(surname), Some(yr)) => format!("{surname} ({yr}): {}", truncate_title(&title, 140)),
+        (None, Some(yr)) => format!("({yr}) {}", truncate_title(&title, 140)),
+        _ => truncate_title(&title, 150),
     };
 
     Some((key, label))
@@ -2186,6 +2390,32 @@ fn split_bib_sentences(entry: &str) -> Vec<&str> {
                     .unwrap_or("");
                 let is_single_initial = last_word.chars().count() == 1
                     && last_word.chars().next().map(|c| c.is_uppercase()).unwrap_or(false);
+                // Distinguish Vancouver/PLOS trailing author initial ("Watson M, Warr A. Title...")
+                // from a Western leading initial ("A. Vaswani").
+                let is_vancouver_trailing_initial = if is_single_initial {
+                    let ws: Vec<&str> = seg_before.split_whitespace().collect();
+                    let prev_tok = if ws.len() >= 2 { ws[ws.len() - 2] } else { "" };
+                    let prev_is_surname = prev_tok.chars().count() >= 2
+                        && !prev_tok.ends_with([',', ';', '.'])
+                        && prev_tok
+                            .chars()
+                            .next()
+                            .map(|c| c.is_uppercase())
+                            .unwrap_or(false)
+                        && !matches!(prev_tok.to_ascii_lowercase().as_str(), "and" | "de" | "van" | "von");
+                    let rest_after = entry[i + 2..].trim_start();
+                    let rest_looks_like_title = seg_before.contains(',')
+                        || rest_after.contains(';')
+                        || rest_after.contains(':')
+                        || rest_after
+                            .split(['.', ';'])
+                            .next()
+                            .map(|s| s.split_whitespace().count() >= 4)
+                            .unwrap_or(false);
+                    prev_is_surname && rest_looks_like_title
+                } else {
+                    false
+                };
                 // Check if two-letter fused initials like "C.C." or "J.E."
                 let is_dotted_initial = last_word.len() >= 3
                     && last_word.chars().enumerate().all(|(idx, c)| {
@@ -2237,8 +2467,10 @@ fn split_bib_sentences(entry: &str) -> Vec<&str> {
                         | "jr"
                         | "sr"
                 );
-                // Note: do NOT skip after "et al." — "et al." ends the author list!
-                is_single_initial || is_dotted_initial || is_non_ending_abbrev
+                // Note: do NOT skip after "et al." or Vancouver trailing initial "Surname I."
+                (is_single_initial && !is_vancouver_trailing_initial)
+                    || is_dotted_initial
+                    || is_non_ending_abbrev
             } else {
                 false
             };
@@ -2333,9 +2565,9 @@ fn is_likely_author_segment(s: &str) -> bool {
 }
 
 fn extract_title_from_ref_entry(entry: &str) -> Option<String> {
-    // 1. Quoted title: "...", “...”, ‘‘...’’ (IEEE Access), ``...'', «...»
+    // 1. Quoted title: "...", “...”, ‘‘...’’ (IEEE Access), ``...'', «...», ł...” (TeX custom font)
     if let Some(cap) = quoted_title_regex().captures(entry) {
-        for idx in 1..=5 {
+        for idx in 1..=6 {
             if let Some(m) = cap.get(idx) {
                 let t = m.as_str().trim().trim_end_matches([',', '.', ';', ':']);
                 if t.split_whitespace().count() >= 2 && t.chars().count() >= 6 {
@@ -2625,6 +2857,14 @@ fn normalize_venue_tag(raw: &str) -> Option<String> {
         ("osdi", "osdi"),
         ("sosp", "sosp"),
         ("nsdi", "nsdi"),
+        ("asplos", "asplos"),
+        ("podc", "podc"),
+        ("ccs", "ccs"),
+        ("eurosys", "eurosys"),
+        ("isca", "isca"),
+        ("micro", "micro"),
+        ("pldi", "pldi"),
+        ("popl", "popl"),
         ("usenix", "usenix"),
         ("ieee", "ieee"),
         ("nature", "nature"),
@@ -2798,6 +3038,71 @@ pub fn find_first_arxiv_id(text: &str) -> Option<String> {
         .map(|m| strip_arxiv_version(m.as_str()))
 }
 
+/// Detects a bare arXiv identifier inside a filename or title (e.g. `2201.05677v3` or `1908.01738`),
+/// validating that the YYMM prefix is a plausible arXiv year/month (`0704`..=`2912`).
+pub fn find_bare_arxiv_id(text: &str) -> Option<String> {
+    for cap in bare_arxiv_regex().captures_iter(text) {
+        if let Some(m) = cap.get(1) {
+            let raw = m.as_str();
+            let yy: u32 = raw[0..2].parse().ok()?;
+            let mm: u32 = raw[2..4].parse().ok()?;
+            if (7..=29).contains(&yy) && (1..=12).contains(&mm) {
+                return Some(strip_arxiv_version(raw));
+            }
+        }
+    }
+    None
+}
+
+/// Extracts `(authors, year, title, venue_tag)` from a plain APA-style citation line inside
+/// an Obsidian `#source` wrapper note, e.g.:
+/// `Schlichtkrull, A., Rhiger, M., & Ernst, G. (2021). Predictive data race detection for GPUs. In Proceedings of ASPLOS '21.`
+fn parse_source_wrapper_citation(
+    body: &str,
+) -> Option<(Vec<String>, Option<String>, Option<String>, Option<String>)> {
+    for raw_line in body.lines() {
+        let line = raw_line.trim();
+        if line.len() < 28
+            || line.starts_with('#')
+            || line.starts_with("![[")
+            || line.starts_with("[[")
+            || line.starts_with('[')
+            || line.starts_with("http")
+        {
+            continue;
+        }
+        // Look for "(YYYY)." author-year boundary
+        if let Some(m) = after_year_boundary_regex().find(line) {
+            let before = line[..m.start()].trim().trim_end_matches([',', '.']);
+            let year = extract_first_year(m.as_str());
+            let title = extract_title_from_ref_entry(line);
+            let mut authors = Vec::new();
+            if !before.is_empty() && before.len() <= 220 {
+                // Split APA "Last, I., Last2, I2., & Last3, I3." cleanly
+                let unified = before
+                    .replace(", & ", "; ")
+                    .replace(" & ", "; ")
+                    .replace(", and ", "; ")
+                    .replace(" and ", "; ");
+                for chunk in unified.split(';') {
+                    // Further split "Last, I., Last2, I2." on "., "
+                    for sub in chunk.split("., ") {
+                        let cleaned = sub.trim().trim_end_matches([',', '.']);
+                        if cleaned.len() >= 3 {
+                            push_clean_author(cleaned, &mut authors);
+                        }
+                    }
+                }
+            }
+            let venue = normalize_venue_tag(line);
+            if year.is_some() && (title.is_some() || !authors.is_empty()) {
+                return Some((authors, year, title, venue));
+            }
+        }
+    }
+    None
+}
+
 fn strip_arxiv_version(id: &str) -> String {
     let lower = id.trim().to_ascii_lowercase();
     if let Some(pos) = lower.rfind('v') {
@@ -2950,6 +3255,11 @@ fn arxiv_regex() -> &'static Regex {
     })
 }
 
+fn bare_arxiv_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\b(\d{4}\.\d{4,5}(?:v\d+)?)\b").unwrap())
+}
+
 fn year_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"\b(?:18\d{2}|19\d{2}|20[0-3]\d)\b").unwrap())
@@ -2976,7 +3286,7 @@ fn references_heading_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?im)^[ \t]*(?:#{1,4}[ \t]*)?(?:(?:[IVXLC]+|\d+(?:\.\d+)*)\.?[ \t]+)?(?:r[ \t]*e[ \t]*f[ \t]*e[ \t]*r[ \t]*e[ \t]*n[ \t]*c[ \t]*e[ \t]*s(?:[ \t]+(?:and|&)[ \t]+notes)?|bibliography|works[ \t]+cited|literature[ \t]+cited|bibliograf[ií]a|referencias|r[eé]f[eé]rences)[ \t.:]*$",
+            r"(?im)^[ \t]*(?:#{1,4}[ \t]*)?(?:(?:[IVXLC]+|\d+(?:\.\d+)*)\.?[ \t]+)?(?:(?:methods|extended[ \t]+data|supplementary)[ \t]+)?(?:r[ \t]*e[ \t]*f[ \t]*e[ \t]*r[ \t]*e[ \t]*n[ \t]*c[ \t]*e[ \t]*s(?:[ \t]+(?:and|&)[ \t]+notes)?|bibliography|works[ \t]+cited|literature[ \t]+cited|bibliograf[ií]a|referencias|r[eé]f[eé]rences)[ \t.:]*$",
         )
         .unwrap()
     })
@@ -2992,6 +3302,11 @@ fn ref_item_start_regex() -> &'static Regex {
 fn numeric_bracket_start_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^\[(\d{1,3})\](?:\s|$)").unwrap())
+}
+
+fn multiline_bracket_num_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?m)^\[(\d{1,3})\]\s+\S").unwrap())
 }
 
 fn bracket_one_start_regex() -> &'static Regex {
@@ -3108,7 +3423,7 @@ fn quoted_title_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?:"([^"]{6,200})"|“([^”]{6,200})”|‘‘([^’]{6,200})’’|``([^']{6,200})''|«([^»]{6,200})»)"#,
+            r#"(?:"([^"]{6,200})"|“([^”]{6,200})”|‘‘([^’]{6,200})’’|``([^']{6,200})''|«([^»]{6,200})»|ł([^”"]{6,200})[”"])"#,
         )
         .unwrap()
     })
@@ -3230,5 +3545,255 @@ Compare with prior work (arXiv:1706.03762v7).
         .expect("should accept remote-only research inputs");
         assert!(files.is_empty());
         assert_eq!(remotes.len(), 3);
+    }
+
+    #[test]
+    fn parses_ieee_and_usenix_bracketed_numeric_pdf_references() {
+        let pdf_text = concat!(
+            "Scalable Consensus in Modern Datacenters\n",
+            "Alice Smith, Bob Jones\n",
+            "DOI: 10.1145/9999999.1111111\n\n",
+            "Abstract\n",
+            "We evaluate consensus protocols under network partitions.\n\n",
+            "\x0cREFERENCES\n",
+            "[1] D. Ongaro and J. Ousterhout, ‘‘In Search of an Understandable Consensus Algorithm,’’ in Proc. USENIX ATC, 2014, pp. 305–319.\n",
+            "[2] L. Lamport, \"Paxos Made Simple,\" ACM SIGACT News, vol. 32, no. 4, pp. 51–58, 2001. doi:10.1145/\n",
+            "503112.503114\n",
+            "[3] M. Castro and B. Liskov, \"Practical Byzantine Fault Tolerance,\" in OSDI, 1999, pp. 173–186.\n",
+            "[4] J. Dean and S. Ghemawat, \"MapReduce: Simplified Data Processing on Large Clusters,\" Commun. ACM, 2008. arXiv:1234.56789\n\n",
+            "ALICE SMITH (Member, IEEE) received the Ph.D. degree in computer science in 2020.\n"
+        );
+        let note = parse_research_pdf_text(pdf_text, "ieee_consensus.pdf");
+        let targets: HashSet<&str> = note.links.iter().map(|l| l.target.as_str()).collect();
+        assert_eq!(targets.len(), 4, "expected 4 distinct IEEE/USENIX sources, got {targets:?}");
+        assert!(targets.contains("doi:10.1145/503112.503114"));
+        assert!(targets.contains("arxiv:1234.56789"));
+        assert_eq!(note.url.as_deref(), Some("https://doi.org/10.1145/9999999.1111111"));
+    }
+
+    #[test]
+    fn parses_springer_lncs_and_mixed_nature_numbered_dot_references() {
+        let pdf_text = r#"Single-Cell Atlas Integration
+D. Lee, Z. Liu
+
+References
+
+1.
+
+Lee, D. et al. Single-cell atlas of transcriptomic vulnerability across brain disorders. Nature 657, 988–1002 (2026). https://doi.org/10.1038/s41586-025-09573-z
+
+2.
+
+Liu, Z. et al. Single-cell multiregion epigenomic rewiring in disease. Cell 188, 4980–5002 (2025). https://doi.org/10.1016/j.cell.2025.06.031
+
+3.
+
+Vaswani, A. et al.: Attention Is All You Need. In: NeurIPS (2017)
+
+10. Slyper, M. et al. A single-cell and single-nucleus RNA-Seq toolbox for human tumors. Nat. Med. 26, 792–802 (2020). https://doi.org/10.1038/s41591-020-0844-1
+11. Thrupp, N. et al. Single-nucleus RNA-seq is not suitable for detection of activation genes. Cell Rep. 32, 108189 (2020). https://doi.org/10.1016/j.celrep.2020.108189
+
+Methods references
+
+51. Foy, J.-P. et al. Datasets for gene expression profiles of head and neck carcinoma. Data Brief 44, 108556 (2022). https://doi.org/10.1016/j.dib.2022.108556
+52. Limagne, E. et al. MEK inhibition overcomes chemoimmunotherapy resistance. Cancer Cell 40, 136–152 (2022). https://doi.org/10.1016/j.ccell.2021.12.009
+53. Jung, H. et al. DNA methylation loss promotes immune evasion. Nat. Commun. 10, 4278 (2019). https://doi.org/10.1038/s41467-019-12159-9
+"#;
+        let note = parse_research_pdf_text(pdf_text, "nature_mixed.pdf");
+        let targets: HashSet<&str> = note.links.iter().map(|l| l.target.as_str()).collect();
+        assert_eq!(targets.len(), 8, "expected all 8 mixed standalone+inline+Methods references, got {targets:?}");
+        assert!(targets.contains("doi:10.1038/s41591-020-0844-1"));
+        assert!(targets.contains("doi:10.1016/j.dib.2022.108556"));
+    }
+
+    #[test]
+    fn parses_plos_vancouver_trailing_single_initial_references() {
+        let pdf_text = r#"Polypolish: Short-read polishing of bacterial genomes
+Ryan Wick, Kathryn Holt
+
+References
+
+1.
+
+Koren S, Phillippy AM. One chromosome, one contig: complete microbial genomes from long-read sequencing and assembly; 23:110–120.
+
+2.
+
+Watson M, Warr A. Errors in long-read assemblies can critically affect protein prediction; 37(2):124–126.
+
+3.
+
+Hu J, Fan J, Sun Z, Liu S. NextPolish: a fast and efficient genome polishing tool for long-read assembly; 36(7):2253–2255.
+
+4.
+
+Li H, Durbin R. Fast and accurate short read alignment with Burrows-Wheeler transform; 25(14):1754–1760.
+"#;
+        let note = parse_research_pdf_text(pdf_text, "plos_vancouver.pdf");
+        let targets: HashSet<&str> = note.links.iter().map(|l| l.target.as_str()).collect();
+        assert_eq!(targets.len(), 4, "expected all 4 PLOS Vancouver references including 1-letter trailing initials, got {targets:?}");
+    }
+
+    #[test]
+    fn parses_author_year_pdf_with_numbered_appendix_without_zero_sources() {
+        // Reproduces exact real-world failure from arXiv / ACL papers where References are
+        // unnumbered Author-Year but a later Appendix contains numbered lists "1. ... 2. ... 3. ..."
+        // or "(1) ... (2) ... (3) ...".
+        let pdf_text = r#"Looped Weight-Space Programming
+Jane Doe, John Roe
+
+References
+
+Dehghani, M., Gouws, S., Vinyals, O., Uszkoreit, J., and Kaiser, Ł. Universal Transformers. In International Conference on Learning Representations (ICLR), 2019. arXiv:1807.03819.
+
+Altabaa, A., Chen, S., Lafferty, J., and Yang, Z. Unlocking Out-of-Distribution Generalization in Transformers via Recursive Reasoning. arXiv preprint arXiv:2510.14095, 2025.
+
+Back de Luca, A. and Fountoulakis, K. Simulation of Graph Algorithms with Looped Transformers. In ICML, 2024. arXiv:2402.01107.
+
+Wenqiang Lei, Xisen Jin, and Dawei Yin. 2018. Sequicity: Simplifying task-oriented dialogue systems with single sequence-to-sequence architectures. In Proceedings of ACL, pages 1437–1447.
+
+Appendix A. Prompt Templates
+1. First prompt instruction for the evaluation harness.
+2. Second prompt instruction for the evaluation harness.
+3. Third prompt instruction for the evaluation harness.
+(1) Dialogue turn example one.
+(2) Dialogue turn example two.
+(3) Dialogue turn example three.
+"#;
+        let note = parse_research_pdf_text(pdf_text, "arxiv_author_year_appendix.pdf");
+        let targets: HashSet<&str> = note.links.iter().map(|l| l.target.as_str()).collect();
+        assert_eq!(targets.len(), 4, "expected 4 author-year sources unaffected by numbered Appendix, got {targets:?}");
+        assert!(targets.contains("arxiv:1807.03819"));
+        assert!(targets.contains("arxiv:2510.14095"));
+        assert!(targets.contains("arxiv:2402.01107"));
+    }
+
+    #[test]
+    fn parses_detached_number_column_mdpi_and_lipics_references() {
+        let pdf_text = r#"Algorithmic Verification of Distributed Protocols
+Carlos Baquero, Nuno Preguiça
+
+References
+1.
+2.
+3.
+4.
+
+Shapiro, M.; Preguiça, N.; Baquero, C.; Zawirski, M. Conflict-Free Replicated Data Types. In SSS 2011; pp. 386–400. doi:10.1007/978-3-642-24550-3_29.
+Lamport, L. Time, Clocks, and the Ordering of Events in a Distributed System. Commun. ACM 1978, 21, 558–565. doi:10.1145/359545.359563.
+Fischer, M.J.; Lynch, N.A.; Paterson, M.S. Impossibility of Distributed Consensus with One Faulty Process. J. ACM 1985, 32, 374–382.
+Gilbert, S.; Lynch, N. Brewer's Conjecture and the Feasibility of Consistent, Available, Partition-Tolerant Web Services. SIGACT News 2002, 33, 51–59.
+"#;
+        let note = parse_research_pdf_text(pdf_text, "mdpi_detached.pdf");
+        let targets: HashSet<&str> = note.links.iter().map(|l| l.target.as_str()).collect();
+        assert_eq!(targets.len(), 4, "expected 4 references from detached-column MDPI/LIPIcs layout, got {targets:?}");
+        assert!(targets.contains("doi:10.1007/978-3-642-24550-3_29"));
+        assert!(targets.contains("doi:10.1145/359545.359563"));
+    }
+
+    #[test]
+    fn parses_alphanumeric_bracket_and_aps_no_heading_references() {
+        let alpha_pdf = r#"Zero-Knowledge Proofs in Practice
+Eve Crypto
+
+Bibliography
+[GMR85] S. Goldwasser, S. Micali, and C. Rackoff. The knowledge complexity of interactive proof-systems. STOC 1985.
+[Gro16] J. Groth. On the size of pairing-based non-interactive arguments. EUROCRYPT 2016. doi:10.1007/978-3-662-49896-5_11
+[GWC19] A. Gabizon, Z. Williamson, and O. Ciobotaru. PLONK: Permutations over Lagrange-bases for Oecumenical Noninteractive arguments of Knowledge. 2019.
+"#;
+        let alpha_note = parse_research_pdf_text(alpha_pdf, "crypto_alpha.pdf");
+        let alpha_targets: HashSet<&str> = alpha_note.links.iter().map(|l| l.target.as_str()).collect();
+        assert_eq!(alpha_targets.len(), 3, "expected 3 alphanumeric [Key] sources, got {alpha_targets:?}");
+
+        // APS / RevTeX style: NO "References" heading, jumps straight from body text into [1], [2], [3]
+        let aps_body = "Quantum error correction relies on stabilizer measurements and fault-tolerant decoding across lattices. ".repeat(12);
+        let aps_pdf = format!(
+            "Quantum Error Compensation\nAda Phys\n\n{aps_body}\n\n[1] A. Kitaev, Fault-tolerant quantum computation by anyons, Ann. Phys. 303, 2 (2003).\n[2] A. G. Fowler, M. Mariantoni, J. M. Martinis, and A. N. Cleland, Surface codes: Towards practical large-scale quantum computation, Phys. Rev. A 86, 032324 (2012).\n[3] D. Gottesman, Stabilizer Codes and Quantum Error Correction, Ph.D. thesis, Caltech (1997).\n"
+        );
+        let aps_note = parse_research_pdf_text(&aps_pdf, "aps_revtex.pdf");
+        let aps_targets: HashSet<&str> = aps_note.links.iter().map(|l| l.target.as_str()).collect();
+        assert_eq!(aps_targets.len(), 3, "expected 3 APS/RevTeX no-heading sources, got {aps_targets:?}");
+    }
+
+    #[test]
+    fn handles_multibyte_utf8_titles_bibtex_authors_urls_and_unicode_tags() {
+        // P0: Multibyte UTF-8 characters straddling byte 20 in PDF titles must never panic
+        let cjk = parse_research_pdf_text(
+            "分布式系统中的共识算法与容错机制研究\n张三, 李四\nAbstract: Consensus.\n",
+            "cjk.pdf",
+        );
+        assert!(!cjk.title.is_empty());
+
+        let emoji = parse_research_pdf_text(
+            "Distributed Graph 🚀 Visualization\nAlice Smith, Bob Jones\nAbstract: Hello.\n",
+            "emoji.pdf",
+        );
+        assert!(!emoji.title.is_empty());
+
+        let accented = parse_research_pdf_text(
+            "Paper on Marc & N. ç author\nNuno Preguiça\nAbstract: CRDT.\n",
+            "accent.pdf",
+        );
+        assert!(!accented.title.is_empty());
+
+        // P1: BibTeX "Last, First and Last2, First2" authors + URL + Unicode keywords
+        let bib = parse_bibtex_content(
+            r#"@inproceedings{shapiro2011,
+  title = {Conflict-Free Replicated Data Types},
+  author = {Shapiro, Marc and Preguiça, Nuno and Baquero, Carlos},
+  year = {2011},
+  doi = {10.1007/978-3-642-24550-3_29},
+  keywords = {CRDT, 分布式系统, résumé}
+}"#,
+            Path::new("refs.bib"),
+            "refs.bib",
+        );
+        assert_eq!(bib.len(), 1);
+        assert_eq!(bib[0].authors.len(), 3, "expected 3 authors, got {:?}", bib[0].authors);
+        assert_eq!(
+            bib[0].url.as_deref(),
+            Some("https://doi.org/10.1007/978-3-642-24550-3_29")
+        );
+        assert!(bib[0].tags.contains(&"résumé".to_string()));
+        assert!(bib[0].tags.contains(&"分布式系统".to_string()));
+
+        // P1/P2: YAML quoted "Last, First" authors + URL populated from DOI
+        let md = parse_research_markdown_content(
+            r#"---
+title: CRDT Study
+authors: ["Preguiça, Nuno", "Smith, Alice"]
+doi: 10.1145/3293611.3331591
+---
+Body text.
+"#,
+            PathBuf::from("crdt.md"),
+            "crdt.md".into(),
+            "crdt".into(),
+        );
+        assert_eq!(md.authors.len(), 2, "expected 2 YAML authors, got {:?}", md.authors);
+        assert_eq!(md.url.as_deref(), Some("https://doi.org/10.1145/3293611.3331591"));
+    }
+
+    #[test]
+    fn recovers_two_column_out_of_order_bracket_references_and_ligatures() {
+        let body = "This paper studies distributed consensus and efficient data race detection across GPUs. ".repeat(16);
+        let pdf_text = format!(
+            "Ef\u{fb01}cient Consensus & Race Detection\nAlice Smith\n\n{body}\n\n\
+[14] A. Spiegelman, N. Giridharan, \"Bullshark: DAG BFT Protocols Made Practical,\" CCS, 2022.\n\
+[15] G. Danezis, L. Kokoris-Kogias, \"Narwhal and Tusk: A DAG-based Mempool,\" EuroSys, 2022.\n\
+[16] I. Keidar, E. Kokoris-Kogias, \"All You Need Is DAG,\" PODC, 2021.\n\n\
+References\n\n\
+[8] L. Yang, S. J. Park, łDispersedLedger: High-Throughput Byzantine Consensus,” NSDI, 2022.\n\
+[9] M. Castro and B. Liskov, łPractical Byzantine Fault Tolerance,” OSDI, 1999.\n\
+[10] L. Lamport, łPaxos Made Simple,” ACM SIGACT News, 2001.\n"
+        );
+        let note = parse_research_pdf_text(&pdf_text, "two_col.pdf");
+        assert!(note.title.contains("Efficient"), "ligature should normalize: {}", note.title);
+        let targets: HashSet<&str> = note.links.iter().map(|l| l.target.as_str()).collect();
+        assert_eq!(
+            targets.len(),
+            6,
+            "expected all 6 references (3 pre-heading + 3 post-heading starting at [8]), got {targets:?}"
+        );
     }
 }

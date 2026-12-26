@@ -5,19 +5,22 @@
 //! force-directed physics, Minkowski convex bubble geometry, SVG exporter, and CSV exporter
 //! natively inside WebAssembly.
 
+use obsidian_graph_viz::bib_export::{
+    collect_bib_entries, render_bibtex_string, render_obsidian_markdown_string,
+};
 use obsidian_graph_viz::bubbles::compute_cluster_bubbles;
 use obsidian_graph_viz::clustering::{edge_color, node_color, node_radius};
 use obsidian_graph_viz::csv_export::render_csv_string;
-use obsidian_graph_viz::demo_graph::generate_distributed_research_demo;
 use obsidian_graph_viz::graph::{FilterConfig, KnowledgeGraph, RawVault};
 use obsidian_graph_viz::layout::{ForceLayout, LayoutParams};
-use obsidian_graph_viz::parser::{self, ParsedNote, RawLink, RawLinkKind};
+use obsidian_graph_viz::parser::{ParsedNote, RawLink, RawLinkKind};
 use obsidian_graph_viz::research;
+use obsidian_graph_viz::state_io::{parse_state_json, render_state_json};
 use obsidian_graph_viz::svg_export::{ExportOptions, render_svg_string};
 use obsidian_graph_viz::types::ColorMode;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::slice;
 
@@ -36,26 +39,24 @@ struct WebEngine {
     show_cluster_bubbles: bool,
     organic_motion: bool,
     organic_activity: f32,
-    explicit_depths: HashMap<String, u8>,
 }
 
 impl WebEngine {
     fn new() -> Self {
         let filter = FilterConfig {
-            research_mode: true,
+            research_mode: false,
             include_orphans: true,
             include_images: false,
             include_urls: true,
             include_unresolved: true,
             include_pdf_sources: true,
             min_shared_citations: 1,
+            max_sources_per_paper: 10,
         };
         let params = LayoutParams::default();
-        let vault = generate_distributed_research_demo(42);
+        let vault = RawVault::new(Vec::new(), PathBuf::from("obsidian-vault"));
         let graph = vault.build_graph(&filter);
-        let mut layout = ForceLayout::new(&graph, &params);
-        layout.run_iterations(&graph, &params, 180);
-        layout.energy = 0.4;
+        let layout = ForceLayout::new(&graph, &params);
 
         Self {
             vault,
@@ -67,79 +68,7 @@ impl WebEngine {
             show_cluster_bubbles: true,
             organic_motion: true,
             organic_activity: 0.85,
-            explicit_depths: HashMap::new(),
         }
-    }
-
-    fn compute_node_depths(&self) -> (Vec<u8>, u8) {
-        let n = self.graph.nodes.len();
-        if n == 0 {
-            return (Vec::new(), 0);
-        }
-
-        const UNSET: u8 = u8::MAX;
-        let mut depths = vec![UNSET; n];
-        let mut explicit_set = vec![false; n];
-
-        // 1. Seed depths from explicit map (e.g. streamed citation depth 0, 1, 2, 3...) and local notes
-        for (i, node) in self.graph.nodes.iter().enumerate() {
-            if let Some(rel) = &node.rel_path {
-                if let Some(&d) = self.explicit_depths.get(&rel.to_ascii_lowercase()) {
-                    depths[i] = d;
-                    explicit_set[i] = true;
-                    continue;
-                }
-            }
-            if node.kind == obsidian_graph_viz::graph::NodeKind::Note {
-                depths[i] = 0;
-            }
-        }
-
-        // 2. Build directed adjacency list and run multi-source BFS to assign depth to cited sources
-        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for edge in &self.graph.edges {
-            if edge.source < n && edge.target < n {
-                adj[edge.source].push(edge.target);
-                if edge.bidirectional {
-                    adj[edge.target].push(edge.source);
-                }
-            }
-        }
-
-        let mut queue: VecDeque<usize> = VecDeque::new();
-        for (i, &d) in depths.iter().enumerate() {
-            if d != UNSET {
-                queue.push_back(i);
-            }
-        }
-
-        while let Some(u) = queue.pop_front() {
-            let next_d = depths[u].saturating_add(1).min(8);
-            for &v in &adj[u] {
-                if explicit_set[v] {
-                    // Keep explicitly tagged depth if shallower or equal; allow relaxing if cited from an even shallower level
-                    if next_d < depths[v] {
-                        depths[v] = next_d;
-                        queue.push_back(v);
-                    }
-                } else if next_d < depths[v] {
-                    depths[v] = next_d;
-                    queue.push_back(v);
-                }
-            }
-        }
-
-        let mut max_depth = 0u8;
-        for d in &mut depths {
-            if *d == UNSET {
-                *d = 0;
-            }
-            if *d > max_depth {
-                max_depth = *d;
-            }
-        }
-
-        (depths, max_depth)
     }
 
     fn rebuild_preserving_positions(&mut self) {
@@ -198,8 +127,6 @@ struct JsRemotePaper {
     #[serde(default)]
     url: Option<String>,
     #[serde(default)]
-    depth: Option<u8>,
-    #[serde(default)]
     links: Vec<JsRemoteLink>,
 }
 
@@ -218,7 +145,6 @@ struct FrameSnapshot {
     bubbles: Vec<RenderBubble>,
     stats: obsidian_graph_viz::graph::GraphStats,
     energy: f32,
-    max_depth: u8,
 }
 
 #[derive(Serialize)]
@@ -226,13 +152,16 @@ struct RenderNode {
     id: usize,
     key: String,
     label: String,
+    full_title: String,
     kind: obsidian_graph_viz::graph::NodeKind,
     x: f32,
     y: f32,
-    depth: u8,
     radius: f32,
     color: [u8; 3],
     authors: Vec<String>,
+    year: Option<String>,
+    doi: Option<String>,
+    arxiv: Option<String>,
     tags: Vec<String>,
     cluster_id: usize,
     in_degree: usize,
@@ -318,26 +247,10 @@ pub extern "C" fn last_str_len() -> usize {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn init_demo(seed: u64) {
-    ENGINE.with(|e| {
-        let eng = &mut *e.borrow_mut();
-        eng.filter.research_mode = true;
-        eng.filter.min_shared_citations = 1;
-        eng.explicit_depths.clear();
-        eng.vault = generate_distributed_research_demo(seed);
-        eng.graph = eng.vault.build_graph(&eng.filter);
-        eng.layout = ForceLayout::new(&eng.graph, &eng.params);
-        eng.layout.run_iterations(&eng.graph, &eng.params, 200);
-        eng.layout.energy = 0.45;
-    });
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn clear_vault(research_mode: i32) {
     ENGINE.with(|e| {
         let mut eng = e.borrow_mut();
         eng.filter.research_mode = research_mode != 0;
-        eng.explicit_depths.clear();
         eng.vault = RawVault::new(Vec::new(), PathBuf::from("web-upload"));
         eng.graph = eng.vault.build_graph(&eng.filter);
         eng.layout = ForceLayout::new(&eng.graph, &eng.params);
@@ -360,11 +273,11 @@ pub extern "C" fn add_markdown(
         .unwrap_or(&name)
         .to_string();
 
-    let note = if as_research != 0 {
-        research::parse_research_markdown_content(&content, PathBuf::new(), name, stem)
-    } else {
-        parser::parse_markdown_content(&content, PathBuf::new(), name, stem)
-    };
+    // Always parse DOIs, arXiv IDs, YAML metadata, @citekeys, and ## References from Markdown
+    // notes (while preserving all Obsidian [[wikilinks]], embeds, URLs, and #tags) so Markdown
+    // uploads support BibTeX export cleanly in both Research and Obsidian note modes!
+    let _ = as_research;
+    let note = research::parse_research_markdown_content(&content, PathBuf::new(), name, stem);
 
     ENGINE.with(|e| {
         e.borrow_mut().upsert_local_note(note);
@@ -453,8 +366,6 @@ pub extern "C" fn add_remote_paper_json(json_ptr: *const u8, json_len: usize) ->
         .filter(|a| a.starts_with("doi:"))
         .collect();
 
-    let paper_depth = p.depth.unwrap_or(0).min(8);
-
     let inserted = ENGINE.with(|e| {
         let mut eng = e.borrow_mut();
         let target_rel = note.rel_path.to_ascii_lowercase();
@@ -473,7 +384,6 @@ pub extern "C" fn add_remote_paper_json(json_ptr: *const u8, json_len: usize) ->
         if already_exists {
             return false;
         }
-        eng.explicit_depths.insert(target_rel, paper_depth);
         let mut notes = eng.vault.notes.clone();
         notes.push(note);
         eng.vault = RawVault::new(notes, eng.vault.root.clone());
@@ -522,6 +432,11 @@ pub extern "C" fn set_config_json(json_ptr: *const u8, json_len: usize) {
             let v = (v as usize).min(20);
             filter_changed |= eng.filter.min_shared_citations != v;
             eng.filter.min_shared_citations = v;
+        }
+        if let Some(v) = map.get("max_sources_per_paper").and_then(|v| v.as_u64()) {
+            let v = (v as usize).min(200);
+            filter_changed |= eng.filter.max_sources_per_paper != v;
+            eng.filter.max_sources_per_paper = v;
         }
 
         let mut layout_changed = false;
@@ -632,11 +547,99 @@ pub extern "C" fn release_node(id: usize) {
     });
 }
 
+fn extract_render_meta(
+    n: &obsidian_graph_viz::graph::GraphNode,
+) -> (String, Vec<String>, Option<String>, Option<String>, Option<String>) {
+    let doi = research::find_first_doi(&n.key)
+        .or_else(|| n.target_url.as_deref().and_then(research::find_first_doi))
+        .or_else(|| n.aliases.iter().find_map(|a| research::find_first_doi(a)))
+        .or_else(|| research::find_first_doi(&n.label));
+
+    let arxiv = research::find_first_arxiv_id(&n.key)
+        .or_else(|| n.target_url.as_deref().and_then(research::find_first_arxiv_id))
+        .or_else(|| n.aliases.iter().find_map(|a| research::find_first_arxiv_id(a)))
+        .or_else(|| research::find_first_arxiv_id(&n.label))
+        .or_else(|| research::find_bare_arxiv_id(&n.label));
+
+    // Extract year from label `(YYYY)` or key/aliases `ref:YYYY:...`
+    let mut year: Option<String> = None;
+    let mut parsed_author: Option<String> = None;
+    let trimmed = n.label.trim();
+
+    if let Some(lp) = trimmed.find(" (") {
+        let after = &trimmed[lp + 2..];
+        if after.len() >= 5
+            && after.as_bytes()[4] == b')'
+            && after[..4].chars().all(|c| c.is_ascii_digit())
+        {
+            year = Some(after[..4].to_string());
+            let rest = after[5..].trim();
+            if rest.starts_with(':') {
+                let auth = trimmed[..lp].trim();
+                if !auth.is_empty() {
+                    parsed_author = Some(auth.to_string());
+                }
+            }
+        }
+    }
+    if year.is_none() && trimmed.starts_with('(') && trimmed.len() >= 6 {
+        if let Some(rp) = trimmed.find(')') {
+            let y = &trimmed[1..rp];
+            if y.len() == 4 && y.chars().all(|c| c.is_ascii_digit()) {
+                year = Some(y.to_string());
+            }
+        }
+    }
+    if year.is_none() {
+        let extract_seg_year = |s: &str| -> Option<String> {
+            s.split(':')
+                .find(|seg| {
+                    seg.len() == 4
+                        && seg.chars().all(|c| c.is_ascii_digit())
+                        && (seg.starts_with("19") || seg.starts_with("20") || seg.starts_with("18"))
+                })
+                .map(|seg| seg.to_string())
+        };
+        year = extract_seg_year(&n.key).or_else(|| n.aliases.iter().find_map(|a| extract_seg_year(a)));
+    }
+
+    let mut authors = n.authors.clone();
+    if authors.is_empty() {
+        if let Some(a) = parsed_author {
+            authors.push(a);
+        }
+    }
+
+    // Prefer the longest human-readable alias if the canvas label was truncated with `…`
+    let full_title = if n.label.ends_with('…') {
+        let prefix = n.label.trim_end_matches('…');
+        n.aliases
+            .iter()
+            .filter(|a| {
+                let low = a.to_ascii_lowercase();
+                !low.starts_with("doi:")
+                    && !low.starts_with("arxiv:")
+                    && !low.starts_with("ref:")
+                    && !low.starts_with("oa:")
+                    && !low.starts_with("http://")
+                    && !low.starts_with("https://")
+                    && !low.starts_with("note:")
+                    && !a.starts_with('@')
+            })
+            .find(|a| a.starts_with(prefix) && a.len() > n.label.len())
+            .cloned()
+            .unwrap_or_else(|| n.label.clone())
+    } else {
+        n.label.clone()
+    };
+
+    (full_title, authors, year, doi, arxiv)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn get_snapshot_json() -> usize {
     let json = ENGINE.with(|e| {
         let eng = e.borrow();
-        let (depths, max_depth) = eng.compute_node_depths();
         let nodes: Vec<RenderNode> = eng
             .graph
             .nodes
@@ -644,17 +647,21 @@ pub extern "C" fn get_snapshot_json() -> usize {
             .enumerate()
             .map(|(i, n)| {
                 let p = eng.layout.positions.get(i).copied().unwrap_or([0.0, 0.0]);
+                let (full_title, authors, year, doi, arxiv) = extract_render_meta(n);
                 RenderNode {
                     id: n.id,
                     key: n.key.clone(),
                     label: n.label.clone(),
+                    full_title,
                     kind: n.kind,
                     x: p[0],
                     y: p[1],
-                    depth: depths.get(i).copied().unwrap_or(0),
                     radius: node_radius(n, eng.graph.max_in_degree),
                     color: node_color(n, &eng.graph.clusters, eng.graph.max_degree, eng.color_mode),
-                    authors: n.authors.clone(),
+                    authors,
+                    year,
+                    doi,
+                    arxiv,
                     tags: n.tags.clone(),
                     cluster_id: n.cluster_id,
                     in_degree: n.in_degree,
@@ -731,7 +738,6 @@ pub extern "C" fn get_snapshot_json() -> usize {
             bubbles,
             stats: eng.graph.stats.clone(),
             energy: eng.layout.energy,
-            max_depth,
         };
         serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string())
     });
@@ -770,4 +776,159 @@ pub extern "C" fn export_svg(width: f32, height: f32, show_labels: i32) -> usize
 pub extern "C" fn export_csv() -> usize {
     let csv = ENGINE.with(|e| render_csv_string(&e.borrow().graph));
     store_output(csv)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn get_bibtex_entries_json() -> usize {
+    let json = ENGINE.with(|e| {
+        let eng = e.borrow();
+        // Build with min_shared_citations = 1 and unlimited max_sources_per_paper so every
+        // referenced source is available in the BibTeX picker if the user wants to enable it
+        let mut bib_filter = eng.filter.clone();
+        bib_filter.min_shared_citations = 1;
+        bib_filter.max_sources_per_paper = 0;
+        let bib_graph = eng.vault.build_graph(&bib_filter);
+        let entries = collect_bib_entries(&bib_graph);
+        serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string())
+    });
+    store_output(json)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn export_bibtex_json(keys_ptr: *const u8, keys_len: usize) -> usize {
+    let raw = read_utf8(keys_ptr, keys_len);
+    let selected: Option<HashSet<String>> = if raw.trim().is_empty() {
+        None
+    } else {
+        serde_json::from_str::<Vec<String>>(&raw)
+            .ok()
+            .map(|v| v.into_iter().collect())
+    };
+    let bib = ENGINE.with(|e| {
+        let eng = e.borrow();
+        let mut bib_filter = eng.filter.clone();
+        bib_filter.min_shared_citations = 1;
+        bib_filter.max_sources_per_paper = 0;
+        let bib_graph = eng.vault.build_graph(&bib_filter);
+        render_bibtex_string(&bib_graph, selected.as_ref())
+    });
+    store_output(bib)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn export_obsidian_md_json(keys_ptr: *const u8, keys_len: usize) -> usize {
+    let raw = read_utf8(keys_ptr, keys_len);
+    let selected: Option<HashSet<String>> = if raw.trim().is_empty() {
+        None
+    } else {
+        serde_json::from_str::<Vec<String>>(&raw)
+            .ok()
+            .map(|v| v.into_iter().collect())
+    };
+    let md = ENGINE.with(|e| {
+        let eng = e.borrow();
+        let mut bib_filter = eng.filter.clone();
+        bib_filter.min_shared_citations = 1;
+        bib_filter.max_sources_per_paper = 0;
+        let bib_graph = eng.vault.build_graph(&bib_filter);
+        render_obsidian_markdown_string(&bib_graph, selected.as_ref())
+    });
+    store_output(md)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn export_state_json() -> usize {
+    let json = ENGINE.with(|e| {
+        let eng = e.borrow();
+        render_state_json(
+            &eng.vault,
+            &eng.graph,
+            &eng.layout.positions,
+            &eng.filter,
+            &eng.params,
+            eng.show_cluster_bubbles,
+            eng.color_mode,
+        )
+    });
+    store_output(json)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn import_state_json(json_ptr: *const u8, json_len: usize) -> i32 {
+    let raw = read_utf8(json_ptr, json_len);
+    let imported = match parse_state_json(&raw) {
+        Ok(s) => s,
+        Err(err) => {
+            store_output(err);
+            return 0;
+        }
+    };
+
+    let cfg_json = ENGINE.with(|e| {
+        let eng = &mut *e.borrow_mut();
+        if let Some(cfg) = imported.config {
+            eng.filter.research_mode = cfg.research_mode;
+            eng.filter.include_orphans = cfg.include_orphans;
+            eng.filter.include_images = cfg.include_images;
+            eng.filter.include_urls = cfg.include_urls;
+            eng.filter.include_unresolved = cfg.include_unresolved;
+            eng.filter.include_pdf_sources = cfg.include_pdf_sources;
+            eng.filter.min_shared_citations = cfg.min_shared_citations.clamp(1, 20);
+            eng.filter.max_sources_per_paper = cfg.max_sources_per_paper.min(200);
+            eng.params.spread = cfg.spread.clamp(0.2, 4.0);
+            eng.params.looseness = cfg.looseness.clamp(0.3, 3.5);
+            eng.params.cluster_strength = cfg.cluster_strength.clamp(0.0, 2.5);
+            eng.show_cluster_bubbles = cfg.show_cluster_bubbles;
+            eng.color_mode = cfg.color_mode;
+        } else {
+            // Minimal custom map defaults: clean Obsidian/custom-map mode
+            eng.filter.research_mode = false;
+            eng.filter.include_orphans = true;
+            eng.filter.include_urls = true;
+            eng.filter.include_unresolved = true;
+            eng.filter.include_pdf_sources = true;
+            eng.filter.min_shared_citations = 1;
+        }
+
+        eng.vault = imported.vault;
+        eng.graph = eng.vault.build_graph(&eng.filter);
+        eng.layout = ForceLayout::new(&eng.graph, &eng.params);
+
+        let mut restored = 0usize;
+        for (i, node) in eng.graph.nodes.iter().enumerate() {
+            if let Some(&pos) = imported.positions.get(&node.key) {
+                if pos[0].is_finite() && pos[1].is_finite() {
+                    eng.layout.positions[i] = pos;
+                    restored += 1;
+                }
+            }
+        }
+        if restored * 2 >= eng.graph.nodes.len() && restored > 0 {
+            // Already has saved layout coordinates — settle gently without scrambling
+            eng.layout.energy = 0.08;
+        } else {
+            // Minimal custom map without coordinates — run force layout so it opens crisp
+            eng.layout.run_iterations(&eng.graph, &eng.params, 220);
+            eng.layout.energy = 0.35;
+        }
+
+        serde_json::json!({
+            "research_mode": eng.filter.research_mode,
+            "show_cluster_bubbles": eng.show_cluster_bubbles,
+            "include_orphans": eng.filter.include_orphans,
+            "include_urls": eng.filter.include_urls,
+            "include_unresolved": eng.filter.include_unresolved,
+            "include_pdf_sources": eng.filter.include_pdf_sources,
+            "min_shared_citations": eng.filter.min_shared_citations,
+            "max_sources_per_paper": eng.filter.max_sources_per_paper,
+            "spread": eng.params.spread,
+            "looseness": eng.params.looseness,
+            "cluster_strength": eng.params.cluster_strength,
+            "color_mode": eng.color_mode,
+        })
+        .to_string()
+    });
+
+    store_output(cfg_json);
+    1
 }
