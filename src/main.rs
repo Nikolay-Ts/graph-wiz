@@ -10,14 +10,131 @@ use cli::Cli;
 use obsidian_graph_viz::{bib_export, csv_export, graph, layout, parser, research, state_io, svg_export};
 use graph::{FilterConfig, RawVault};
 use layout::{ForceLayout, LayoutParams};
+use parser::ParsedNote;
 use progress::TerminalProgress;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 use svg_export::ExportOptions;
 
-fn short_name(path: &std::path::Path) -> String {
+fn short_name(path: &Path) -> String {
     path.file_name()
         .and_then(|s| s.to_str())
         .map(|s| s.to_string())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Parses input files concurrently using a fixed-size stdlib worker thread pool,
+/// streaming completions back to the main thread for live progress updates while
+/// preserving exact deterministic input ordering.
+fn parse_files_in_pool<F>(
+    files: &[PathBuf],
+    root: &Path,
+    progress: &mut TerminalProgress,
+    parse_one: F,
+) -> Vec<ParsedNote>
+where
+    F: Fn(&Path, &Path) -> Result<Vec<ParsedNote>> + Sync,
+{
+    let total = files.len();
+    if total == 0 {
+        return Vec::new();
+    }
+
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 16)
+        .min(total);
+
+    if worker_count <= 1 || total <= 2 {
+        let mut out = Vec::with_capacity(total);
+        for (idx, file) in files.iter().enumerate() {
+            let frac = 0.04 + 0.26 * ((idx + 1) as f32 / total as f32);
+            progress.update(
+                "parse",
+                &format!("Parsing ({}/{total}): {}", idx + 1, short_name(file)),
+                frac,
+            );
+            match parse_one(file, root) {
+                Ok(mut entries) => out.append(&mut entries),
+                Err(err) => progress.warn(&format!("{err:#}")),
+            }
+        }
+        return out;
+    }
+
+    // Schedule largest / PDF files first (Longest-Processing-Time-First) so big PDFs
+    // start immediately at t=0 across workers instead of stalling at the end of the queue.
+    let weights: Vec<u64> = files
+        .iter()
+        .map(|p| {
+            let bytes = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            let is_pdf = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("pdf"))
+                .unwrap_or(false);
+            let base = bytes.max(4096);
+            if is_pdf { base.saturating_mul(8) } else { base }
+        })
+        .collect();
+    let total_weight: u64 = weights.iter().sum::<u64>().max(1);
+
+    let mut work_order: Vec<usize> = (0..total).collect();
+    work_order.sort_by(|&a, &b| weights[b].cmp(&weights[a]).then_with(|| a.cmp(&b)));
+
+    let next_pos = AtomicUsize::new(0);
+    let (tx, rx) = mpsc::channel::<(usize, String, Result<Vec<ParsedNote>>)>();
+    let mut ordered_results: Vec<Option<Vec<ParsedNote>>> = vec![None; total];
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let tx = tx.clone();
+            let next_pos = &next_pos;
+            let work_order = &work_order;
+            let parse_one = &parse_one;
+            scope.spawn(move || {
+                loop {
+                    let pos = next_pos.fetch_add(1, Ordering::Relaxed);
+                    if pos >= total {
+                        break;
+                    }
+                    let idx = work_order[pos];
+                    let file = &files[idx];
+                    let name = short_name(file);
+                    let res = parse_one(file, root);
+                    if tx.send((idx, name, res)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+
+        let mut completed = 0usize;
+        let mut completed_weight = 0u64;
+        for (idx, name, res) in rx {
+            completed += 1;
+            completed_weight += weights[idx];
+            let frac = 0.04 + 0.26 * (completed_weight as f32 / total_weight as f32);
+            progress.update(
+                "parse",
+                &format!("Parsing [{worker_count}t] ({completed}/{total}): {name}"),
+                frac,
+            );
+            match res {
+                Ok(entries) => ordered_results[idx] = Some(entries),
+                Err(err) => progress.warn(&format!("{err:#}")),
+            }
+        }
+    });
+
+    let mut parsed = Vec::with_capacity(total);
+    for slot in ordered_results.into_iter().flatten() {
+        parsed.extend(slot);
+    }
+    parsed
 }
 
 fn main() -> Result<()> {
@@ -50,43 +167,19 @@ fn main() -> Result<()> {
     let (mut parsed_notes, remote_refs, root) = if effective_research {
         let (files, remote_refs, root) =
             research::collect_research_inputs(&args.inputs, &args.dirs, &args.paper_urls)?;
-        let total = files.len().max(1);
-        let mut papers = Vec::with_capacity(files.len());
-        for (idx, file) in files.iter().enumerate() {
-            let frac = 0.04 + 0.26 * ((idx + 1) as f32 / total as f32);
-            progress.update(
-                "parse",
-                &format!("Parsing ({}/{total}): {}", idx + 1, short_name(file)),
-                frac,
-            );
-            match research::parse_research_file(file, &root) {
-                Ok(mut entries) => papers.append(&mut entries),
-                Err(err) => progress.warn(&format!("{err:#}")),
-            }
-        }
+        let papers = parse_files_in_pool(&files, &root, &mut progress, research::parse_research_file);
         (papers, remote_refs, root)
     } else {
         match parser::collect_markdown_files(&args.inputs, &args.dirs) {
             Ok((files, root)) => {
-                let total = files.len().max(1);
-                let mut notes = Vec::with_capacity(files.len());
-                for (idx, file) in files.iter().enumerate() {
-                    let frac = 0.04 + 0.26 * ((idx + 1) as f32 / total as f32);
-                    progress.update(
-                        "parse",
-                        &format!("Parsing ({}/{total}): {}", idx + 1, short_name(file)),
-                        frac,
-                    );
-                    let res = if wants_bib {
-                        research::parse_research_markdown(file, &root)
+                let notes = parse_files_in_pool(&files, &root, &mut progress, |file, root| {
+                    let note = if wants_bib {
+                        research::parse_research_markdown(file, root)?
                     } else {
-                        parser::parse_markdown_document(file, &root)
+                        parser::parse_markdown_document(file, root)?
                     };
-                    match res {
-                        Ok(note) => notes.push(note),
-                        Err(err) => progress.warn(&format!("{err:#}")),
-                    }
-                }
+                    Ok(vec![note])
+                });
                 (notes, Vec::new(), root)
             }
             Err(md_err) => {
@@ -96,20 +189,12 @@ fn main() -> Result<()> {
                     research::collect_research_inputs(&args.inputs, &args.dirs, &args.paper_urls)
                 {
                     effective_research = true;
-                    let total = files.len().max(1);
-                    let mut papers = Vec::with_capacity(files.len());
-                    for (idx, file) in files.iter().enumerate() {
-                        let frac = 0.04 + 0.26 * ((idx + 1) as f32 / total as f32);
-                        progress.update(
-                            "parse",
-                            &format!("Parsing ({}/{total}): {}", idx + 1, short_name(file)),
-                            frac,
-                        );
-                        match research::parse_research_file(file, &root) {
-                            Ok(mut entries) => papers.append(&mut entries),
-                            Err(err) => progress.warn(&format!("{err:#}")),
-                        }
-                    }
+                    let papers = parse_files_in_pool(
+                        &files,
+                        &root,
+                        &mut progress,
+                        research::parse_research_file,
+                    );
                     (papers, remote_refs, root)
                 } else {
                     return Err(md_err);
@@ -458,4 +543,36 @@ fn print_summary(graph: &graph::KnowledgeGraph, output: &std::path::Path, bubble
     }
 
     println!("Saved graph to {}", output.display());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thread_pool_parser_preserves_deterministic_input_order() {
+        let files: Vec<PathBuf> = (0..16)
+            .map(|i| PathBuf::from(format!("note_{i:02}.md")))
+            .collect();
+        let mut progress = TerminalProgress::new();
+        let parsed = parse_files_in_pool(&files, Path::new("."), &mut progress, |path, _| {
+            let name = short_name(path);
+            let stem = name.trim_end_matches(".md").to_string();
+            // Stagger earlier tasks slightly longer to force out-of-order completion across threads
+            if let Ok(n) = stem.trim_start_matches("note_").parse::<u64>() {
+                std::thread::sleep(std::time::Duration::from_millis((16 - n) % 5));
+            }
+            Ok(vec![parser::parse_markdown_content(
+                &format!("#tag\n[[next]] {stem}"),
+                path.to_path_buf(),
+                name,
+                stem,
+            )])
+        });
+
+        let titles: Vec<&str> = parsed.iter().map(|n| n.title.as_str()).collect();
+        let expected: Vec<String> = (0..16).map(|i| format!("note_{i:02}")).collect();
+        let expected_refs: Vec<&str> = expected.iter().map(|s| s.as_str()).collect();
+        assert_eq!(titles, expected_refs);
+    }
 }
