@@ -3196,8 +3196,8 @@ async function handleCenterSearchSubmit(rawQuery) {
 
 function isBibSourceEntry(entry) {
   if (!entry) return false;
-  if (entry.kind === "Citation" || entry.kind === "Url") return true;
-  if (entry.is_source_note) return true;
+  if (typeof entry.is_published === "boolean") return entry.is_published;
+  if (entry.kind === "Citation") return true;
   return Boolean(entry.doi || entry.arxiv || (entry.authors && entry.authors.length > 0));
 }
 
@@ -4026,7 +4026,7 @@ function wireControls() {
 // Boot WebAssembly Engine & Load Default Obsidian Vault
 // ============================================================
 
-const ASSET_VER = "20261226b";
+const ASSET_VER = "20261226c";
 
 async function loadWasmInstance() {
   const wasmUrl = `./graph_viz_web.wasm?v=${ASSET_VER}`;

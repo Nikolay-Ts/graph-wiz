@@ -28,7 +28,12 @@ pub struct LiveConfig {
     pub initial_remote_refs: Vec<String>,
 }
 
-pub fn run_live_window(vault: RawVault, config: LiveConfig) -> Result<()> {
+pub fn run_live_window(
+    vault: RawVault,
+    graph: KnowledgeGraph,
+    layout: ForceLayout,
+    config: LiveConfig,
+) -> Result<()> {
     let title = if config.filter.research_mode {
         "Research Paper Citation Graph — Live Explorer"
     } else {
@@ -48,7 +53,7 @@ pub fn run_live_window(vault: RawVault, config: LiveConfig) -> Result<()> {
         Box::new(move |cc| {
             configure_dark_theme(&cc.egui_ctx);
             let wayland_pinch = WaylandPinchListener::try_new(cc);
-            Ok(Box::new(GraphApp::new(vault, config, wayland_pinch)))
+            Ok(Box::new(GraphApp::new(vault, graph, layout, config, wayland_pinch)))
         }),
     )
     .map_err(|e| anyhow!("Failed to open live GUI window: {e}"))
@@ -111,13 +116,14 @@ struct GraphApp {
 }
 
 impl GraphApp {
-    fn new(vault: RawVault, config: LiveConfig, wayland_pinch: Option<WaylandPinchListener>) -> Self {
+    fn new(
+        vault: RawVault,
+        graph: KnowledgeGraph,
+        layout: ForceLayout,
+        config: LiveConfig,
+        wayland_pinch: Option<WaylandPinchListener>,
+    ) -> Self {
         let base_vault = vault.clone();
-        let graph = vault.build_graph(&config.filter);
-        let mut layout = ForceLayout::new(&graph, &config.layout_params);
-        // Warm start with a short burst so the initial window opens cleanly structured
-        layout.run_iterations(&graph, &config.layout_params, 140);
-        layout.energy = 0.6;
 
         let initial_job = if !config.initial_remote_refs.is_empty() {
             Some(CitationFetchJob::start_remote_papers(

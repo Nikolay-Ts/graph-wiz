@@ -1,6 +1,7 @@
 mod citation_fetcher;
 mod cli;
 mod gui;
+mod progress;
 mod wayland_pinch;
 
 use anyhow::Result;
@@ -9,10 +10,20 @@ use cli::Cli;
 use obsidian_graph_viz::{bib_export, csv_export, graph, layout, parser, research, state_io, svg_export};
 use graph::{FilterConfig, RawVault};
 use layout::{ForceLayout, LayoutParams};
+use progress::TerminalProgress;
 use svg_export::ExportOptions;
+
+fn short_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| path.display().to_string())
+}
 
 fn main() -> Result<()> {
     let args = Cli::parse();
+    let mut progress = TerminalProgress::new();
+    progress.update("scan", "Scanning input files", 0.02);
 
     let wants_bib = args.bib.is_some()
         || args.export_state.is_some()
@@ -23,34 +34,88 @@ fn main() -> Result<()> {
             .map(|e| e.eq_ignore_ascii_case("bib"))
             .unwrap_or(false);
 
-    let (mut parsed_notes, remote_refs, root) = if args.research {
+    let has_pdf_or_bib_input = args.inputs.iter().chain(args.dirs.iter()).any(|p| {
+        if p.is_file() {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .map(|e| matches!(e.to_ascii_lowercase().as_str(), "pdf" | "bib"))
+                .unwrap_or(false)
+        } else {
+            false
+        }
+    });
+
+    let mut effective_research = args.research || has_pdf_or_bib_input;
+
+    let (mut parsed_notes, remote_refs, root) = if effective_research {
         let (files, remote_refs, root) =
             research::collect_research_inputs(&args.inputs, &args.dirs, &args.paper_urls)?;
+        let total = files.len().max(1);
         let mut papers = Vec::with_capacity(files.len());
-        for file in &files {
+        for (idx, file) in files.iter().enumerate() {
+            let frac = 0.04 + 0.26 * ((idx + 1) as f32 / total as f32);
+            progress.update(
+                "parse",
+                &format!("Parsing ({}/{total}): {}", idx + 1, short_name(file)),
+                frac,
+            );
             match research::parse_research_file(file, &root) {
                 Ok(mut entries) => papers.append(&mut entries),
-                Err(err) => eprintln!("Warning: {err:#}"),
+                Err(err) => progress.warn(&format!("{err:#}")),
             }
         }
         (papers, remote_refs, root)
     } else {
-        let (files, root) = parser::collect_markdown_files(&args.inputs, &args.dirs)?;
-        let mut notes = Vec::with_capacity(files.len());
-        for file in &files {
-            // When --bib is requested on Markdown notes, also parse DOIs, arXiv IDs,
-            // YAML metadata, @citekeys, and ## References while preserving all Obsidian links!
-            let res = if wants_bib {
-                research::parse_research_markdown(file, &root)
-            } else {
-                parser::parse_markdown_document(file, &root)
-            };
-            match res {
-                Ok(note) => notes.push(note),
-                Err(err) => eprintln!("Warning: {err:#}"),
+        match parser::collect_markdown_files(&args.inputs, &args.dirs) {
+            Ok((files, root)) => {
+                let total = files.len().max(1);
+                let mut notes = Vec::with_capacity(files.len());
+                for (idx, file) in files.iter().enumerate() {
+                    let frac = 0.04 + 0.26 * ((idx + 1) as f32 / total as f32);
+                    progress.update(
+                        "parse",
+                        &format!("Parsing ({}/{total}): {}", idx + 1, short_name(file)),
+                        frac,
+                    );
+                    let res = if wants_bib {
+                        research::parse_research_markdown(file, &root)
+                    } else {
+                        parser::parse_markdown_document(file, &root)
+                    };
+                    match res {
+                        Ok(note) => notes.push(note),
+                        Err(err) => progress.warn(&format!("{err:#}")),
+                    }
+                }
+                (notes, Vec::new(), root)
+            }
+            Err(md_err) => {
+                // If no Markdown files were found (e.g. a folder full of PDFs passed to `--bib`),
+                // automatically fall back to research/PDF ingestion!
+                if let Ok((files, remote_refs, root)) =
+                    research::collect_research_inputs(&args.inputs, &args.dirs, &args.paper_urls)
+                {
+                    effective_research = true;
+                    let total = files.len().max(1);
+                    let mut papers = Vec::with_capacity(files.len());
+                    for (idx, file) in files.iter().enumerate() {
+                        let frac = 0.04 + 0.26 * ((idx + 1) as f32 / total as f32);
+                        progress.update(
+                            "parse",
+                            &format!("Parsing ({}/{total}): {}", idx + 1, short_name(file)),
+                            frac,
+                        );
+                        match research::parse_research_file(file, &root) {
+                            Ok(mut entries) => papers.append(&mut entries),
+                            Err(err) => progress.warn(&format!("{err:#}")),
+                        }
+                    }
+                    (papers, remote_refs, root)
+                } else {
+                    return Err(md_err);
+                }
             }
         }
-        (notes, Vec::new(), root)
     };
 
     let filter = FilterConfig {
@@ -59,7 +124,7 @@ fn main() -> Result<()> {
         include_urls: !args.no_urls,
         include_unresolved: !args.no_unresolved,
         include_pdf_sources: !args.no_pdf_source,
-        research_mode: args.research,
+        research_mode: effective_research,
         min_shared_citations: args.min_citations,
         max_sources_per_paper: args.max_sources,
     };
@@ -71,6 +136,34 @@ fn main() -> Result<()> {
 
     if args.live {
         let vault = RawVault::new(parsed_notes, root);
+        progress.update("cluster", "Building live graph & clusters", 0.40);
+        let graph = vault.build_graph(&filter);
+        let mut layout = ForceLayout::new(&graph, &layout_params);
+        let warm_iters = 140usize;
+        for step_i in 0..warm_iters {
+            layout.step(&graph, &layout_params, 1.0);
+            if step_i % 4 == 0 || step_i + 1 == warm_iters {
+                let frac = 0.45 + 0.48 * ((step_i + 1) as f32 / warm_iters as f32);
+                progress.update(
+                    "layout",
+                    &format!("Preparing live graph ({}/{warm_iters})", step_i + 1),
+                    frac,
+                );
+            }
+        }
+        layout.recenter();
+        layout.energy = 0.6;
+
+        let mode_label = if filter.research_mode {
+            "research live"
+        } else {
+            "live graph"
+        };
+        progress.finish(&format!(
+            "Ready: {mode_label} ({}n, {}e)",
+            graph.stats.visible_nodes, graph.stats.visible_edges
+        ));
+
         let initial_state = gui::LiveConfig {
             filter,
             layout_params,
@@ -82,24 +175,26 @@ fn main() -> Result<()> {
             export_height: args.height,
             initial_remote_refs: remote_refs,
         };
-        gui::run_live_window(vault, initial_state)?;
+        gui::run_live_window(vault, graph, layout, initial_state)?;
         return Ok(());
     }
 
     if !remote_refs.is_empty() {
-        println!(
-            "Resolving {} remote paper URL/DOI(s) via OpenAlex...",
-            remote_refs.len()
+        progress.update(
+            "remote",
+            &format!("Fetching {} remote paper(s)", remote_refs.len()),
+            0.34,
         );
         let (fetched, not_found) = citation_fetcher::fetch_remote_papers_blocking(&remote_refs);
         for err in &not_found {
-            eprintln!("Error: {err}");
+            progress.warn(err);
         }
         parsed_notes.extend(fetched);
     }
 
     let vault = RawVault::new(parsed_notes, root);
 
+    progress.update("cluster", "Building graph & Louvain clusters", 0.38);
     let graph = vault.build_graph(&filter);
 
     // If --bib was passed, export all referenced sources (with min_shared_citations = 1 so no
@@ -109,40 +204,41 @@ fn main() -> Result<()> {
         bib_filter.min_shared_citations = 1;
         bib_filter.max_sources_per_paper = 0;
         let bib_graph = vault.build_graph(&bib_filter);
-        let count = bib_export::export_bibtex(bib_path, &bib_graph)?;
-        println!(
-            "Exported {} BibTeX reference(s) to {}",
-            count,
-            bib_path.display()
+        let mut entries = bib_export::collect_bib_entries(&bib_graph);
+        let mut enriched = 0usize;
+        if !args.offline {
+            progress.update("enrich", "Enriching citations online", 0.65);
+            enriched = citation_fetcher::enrich_bib_entries_online(&mut entries);
+        }
+        progress.update(
+            "bib",
+            &format!("Writing BibTeX -> {}", short_name(bib_path)),
+            0.90,
         );
+        let count = bib_export::export_bibtex_entries(bib_path, &entries, args.local_too)?;
         // If user only passed --bib without overriding the default -o graph.svg, exit cleanly
         if args.output == std::path::Path::new("graph.svg") {
+            progress.finish(&format!(
+                "Rendered BibTeX -> {} ({count} refs)",
+                short_name(bib_path)
+            ));
+            if enriched > 0 {
+                println!(
+                    "Enriched {} BibTeX reference(s) via CrossRef / OpenAlex / arXiv.",
+                    enriched
+                );
+            }
+            println!(
+                "Exported {} BibTeX reference(s) to {}",
+                count,
+                bib_path.display()
+            );
             return Ok(());
         }
-    }
-
-    let mut layout = ForceLayout::new(&graph, &layout_params);
-    layout.run_iterations(&graph, &layout_params, args.iterations);
-
-    if let Some(ref state_path) = args.export_state {
-        let count = state_io::export_state_json(
-            state_path,
-            &vault,
-            &graph,
-            &layout.positions,
-            &filter,
-            &layout_params,
-            args.cluster_bubbles,
-            args.color_mode,
-        )?;
-        println!(
-            "Exported lossless graph state ({count} notes, {} visible nodes, {} edges) to {}",
-            graph.stats.visible_nodes,
-            graph.stats.visible_edges,
-            state_path.display()
-        );
-        if args.output == std::path::Path::new("graph.svg") {
-            return Ok(());
+        if enriched > 0 {
+            progress.warn(&format!(
+                "Enriched {enriched} BibTeX reference(s) via CrossRef / OpenAlex / arXiv."
+            ));
         }
     }
 
@@ -153,16 +249,109 @@ fn main() -> Result<()> {
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    if ext == "json" {
+    if ext == "bib" && args.export_state.is_none() {
+        let mut bib_filter = filter.clone();
+        bib_filter.min_shared_citations = 1;
+        bib_filter.max_sources_per_paper = 0;
+        let bib_graph = vault.build_graph(&bib_filter);
+        let mut entries = bib_export::collect_bib_entries(&bib_graph);
+        let mut enriched = 0usize;
+        if !args.offline {
+            progress.update("enrich", "Enriching citations online", 0.65);
+            enriched = citation_fetcher::enrich_bib_entries_online(&mut entries);
+        }
+        progress.update(
+            "bib",
+            &format!("Writing BibTeX -> {}", short_name(&args.output)),
+            0.90,
+        );
+        let count = bib_export::export_bibtex_entries(&args.output, &entries, args.local_too)?;
+        progress.finish(&format!(
+            "Rendered BibTeX -> {} ({count} refs)",
+            short_name(&args.output)
+        ));
+        if enriched > 0 {
+            println!(
+                "Enriched {} BibTeX reference(s) via CrossRef / OpenAlex / arXiv.",
+                enriched
+            );
+        }
+        println!(
+            "Exported {} BibTeX reference(s) to {}",
+            count,
+            args.output.display()
+        );
+        return Ok(());
+    }
+
+    let mut layout = ForceLayout::new(&graph, &layout_params);
+    let total_iters = args.iterations.max(1);
+    for step_i in 0..total_iters {
+        layout.step(&graph, &layout_params, 1.0);
+        if step_i % 6 == 0 || step_i + 1 == total_iters {
+            let frac = 0.42 + 0.46 * ((step_i + 1) as f32 / total_iters as f32);
+            progress.update(
+                "layout",
+                &format!("Simulating layout ({}/{total_iters})", step_i + 1),
+                frac,
+            );
+        }
+    }
+    layout.recenter();
+
+    if let Some(ref state_path) = args.export_state {
+        progress.update(
+            "state",
+            &format!("Exporting state -> {}", short_name(state_path)),
+            0.94,
+        );
+        let count = state_io::export_state_json(
+            state_path,
+            &vault,
+            &graph,
+            &layout.positions,
+            &filter,
+            &layout_params,
+            args.cluster_bubbles,
+            args.color_mode,
+        )?;
+        if args.output == std::path::Path::new("graph.svg") {
+            progress.finish(&format!(
+                "Rendered state JSON -> {} ({count} notes)",
+                short_name(state_path)
+            ));
+            println!(
+                "Exported lossless graph state ({count} notes, {} visible nodes, {} edges) to {}",
+                graph.stats.visible_nodes,
+                graph.stats.visible_edges,
+                state_path.display()
+            );
+            return Ok(());
+        }
+    }
+
+    let out_name = short_name(&args.output);
+    let render_label = if ext == "json" {
+        progress.update("render", &format!("Rendering JSON -> {out_name}"), 0.94);
         svg_export::export_json(&args.output, &graph, &layout.positions)?;
+        format!("Rendered JSON -> {out_name}")
     } else if ext == "csv" {
+        progress.update("render", &format!("Rendering CSV -> {out_name}"), 0.94);
         csv_export::export_csv(&args.output, &graph)?;
+        format!("Rendered CSV -> {out_name}")
     } else if ext == "bib" {
         let mut bib_filter = filter.clone();
         bib_filter.min_shared_citations = 1;
         bib_filter.max_sources_per_paper = 0;
         let bib_graph = vault.build_graph(&bib_filter);
-        let count = bib_export::export_bibtex(&args.output, &bib_graph)?;
+        let mut entries = bib_export::collect_bib_entries(&bib_graph);
+        if !args.offline {
+            progress.update("enrich", "Enriching citations online", 0.92);
+            let _ = citation_fetcher::enrich_bib_entries_online(&mut entries);
+        }
+        progress.update("render", &format!("Writing BibTeX -> {out_name}"), 0.96);
+        let count = bib_export::export_bibtex_entries(&args.output, &entries, args.local_too)?;
+        progress.finish(&format!("Rendered BibTeX -> {out_name} ({count} refs)"));
         println!(
             "Exported {} BibTeX reference(s) to {}",
             count,
@@ -170,6 +359,12 @@ fn main() -> Result<()> {
         );
         return Ok(());
     } else {
+        let target_desc = if args.cluster_bubbles {
+            format!("SVG+bubbles -> {out_name}")
+        } else {
+            format!("SVG image -> {out_name}")
+        };
+        progress.update("render", &target_desc, 0.94);
         let export_opts = ExportOptions {
             width: args.width,
             height: args.height,
@@ -179,8 +374,10 @@ fn main() -> Result<()> {
             spread: layout_params.spread,
         };
         svg_export::export_svg(&args.output, &graph, &layout.positions, &export_opts)?;
-    }
+        format!("Rendered SVG -> {out_name}")
+    };
 
+    progress.finish(&render_label);
     print_summary(&graph, &args.output, args.cluster_bubbles);
     Ok(())
 }

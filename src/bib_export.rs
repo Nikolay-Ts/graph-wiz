@@ -37,7 +37,74 @@ pub struct BibEntry {
     pub linked_from_keys: Vec<String>,
     pub in_degree: usize,
     pub is_source_note: bool,
+    pub is_published: bool,
     pub default_selected: bool,
+}
+
+/// Returns true if this BibTeX entry represents a published academic work
+/// (journal article, conference paper, book, chapter, thesis, arXiv/IACR preprint, or DOI-identified paper)
+/// rather than a local note, website, docs page, or GitHub repository.
+pub fn is_published_document(e: &BibEntry) -> bool {
+    let title_low = e.title.to_ascii_lowercase();
+    let looks_like_course_material = title_low.contains("lecture notes")
+        || title_low.contains("course notes")
+        || title_low.contains("class notes")
+        || title_low.starts_with("lecture ")
+        || title_low.contains("slides")
+        || title_low.contains("homework")
+        || title_low.contains("assignment")
+        || title_low.contains("syllabus")
+        || title_low.contains("problem set")
+        || title_low.contains("cheat sheet");
+    if looks_like_course_material && e.doi.is_none() && e.arxiv.is_none() && e.venue.is_none() {
+        return false;
+    }
+    if e.doi.is_some() || e.arxiv.is_some() {
+        return true;
+    }
+    if !e.authors.is_empty() && (e.year.is_some() || e.venue.is_some()) {
+        return true;
+    }
+    // For local Markdown notes, require actual bibliographic evidence (not just an inferred topic tag like #sosp)
+    let has_pub_type = matches!(
+        e.entry_type.as_str(),
+        "article"
+            | "inproceedings"
+            | "book"
+            | "incollection"
+            | "phdthesis"
+            | "mastersthesis"
+            | "techreport"
+    );
+    if has_pub_type && (e.kind != NodeKind::Note || (e.is_source_note && (e.year.is_some() || e.venue.is_some()))) {
+        return true;
+    }
+    if let Some(ref url) = e.url {
+        let low = url.to_ascii_lowercase();
+        const ACADEMIC_HOSTS: &[&str] = &[
+            "doi.org/",
+            "arxiv.org/",
+            "eprint.iacr.org/",
+            "dl.acm.org/",
+            "ieeexplore.ieee.org/",
+            "link.springer.com/",
+            "usenix.org/",
+            "openreview.net/",
+            "proceedings.mlr.press/",
+            "aclanthology.org/",
+            "proceedings.neurips.cc/",
+            "papers.nips.cc/",
+            "sciencedirect.com/",
+            "nature.com/articles",
+            "science.org/doi",
+            "pubmed.ncbi.nlm.nih.gov/",
+            "jmlr.org/",
+        ];
+        if ACADEMIC_HOSTS.iter().any(|h| low.contains(h)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Collects all exportable BibTeX entries from the current graph, preserving how
@@ -167,7 +234,7 @@ pub fn collect_bib_entries(graph: &KnowledgeGraph) -> Vec<BibEntry> {
             format!("{base_key}_{}", *count)
         };
 
-        entries.push(BibEntry {
+        let mut entry = BibEntry {
             node_id: node.id,
             node_key: node.key.clone(),
             citekey,
@@ -187,9 +254,21 @@ pub fn collect_bib_entries(graph: &KnowledgeGraph) -> Vec<BibEntry> {
             linked_from_keys: node_linked_from,
             in_degree: node.in_degree,
             is_source_note,
+            is_published: false,
             default_selected,
-        });
+        };
+        entry.is_published = is_published_document(&entry);
+        // In non-research (Obsidian) mode, default-select only published documents (local notes
+        // remain available via `--local-too` or manual checkboxes in the web modal).
+        if !graph.stats.research_mode {
+            entry.default_selected = entry.is_published;
+        }
+        entries.push(entry);
     }
+
+    // Deduplicate redundant `.pdf` embeds and duplicate DOI/arXiv entries, merging `referenced_by`
+    // onto the richer entry so e.g. `#source` note + `![[paper - 2201.05677v3.pdf]]` never emit twice!
+    deduplicate_bib_entries(&mut entries);
 
     // Sort: Cited sources & papers with highest in-degree first, then alphabetically by citekey
     entries.sort_by(|a, b| {
@@ -207,7 +286,218 @@ pub fn collect_bib_entries(graph: &KnowledgeGraph) -> Vec<BibEntry> {
             .then_with(|| a.citekey.cmp(&b.citekey))
     });
 
+    regenerate_citekeys(&mut entries);
     entries
+}
+
+fn entry_richness(e: &BibEntry) -> usize {
+    let mut score = 0usize;
+    if e.kind == NodeKind::Note {
+        score += 20;
+    } else if e.kind == NodeKind::Citation {
+        score += 10;
+    }
+    if !e.authors.is_empty() {
+        score += 30;
+    }
+    if e.year.is_some() {
+        score += 15;
+    }
+    if e.venue.is_some() {
+        score += 10;
+    }
+    if e.doi.is_some() {
+        score += 8;
+    }
+    if e.arxiv.is_some() {
+        score += 6;
+    }
+    if !e.title.starts_with("DOI:")
+        && !e.title.starts_with("arXiv:")
+        && !e.title.to_ascii_lowercase().ends_with(".pdf")
+    {
+        score += 25;
+    }
+    score
+}
+
+fn normalize_stem_key(s: &str) -> String {
+    let lower = s.trim().to_ascii_lowercase();
+    let stripped = lower
+        .strip_suffix(".pdf")
+        .or_else(|| lower.strip_suffix(".md"))
+        .or_else(|| lower.strip_suffix(".markdown"))
+        .unwrap_or(&lower);
+    stripped
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+fn merge_bib_entry(dst: &mut BibEntry, src: &BibEntry) {
+    for r in &src.referenced_by {
+        if !r.eq_ignore_ascii_case(&dst.title) && !dst.referenced_by.contains(r) {
+            dst.referenced_by.push(r.clone());
+        }
+    }
+    for k in &src.links_to_keys {
+        if !dst.links_to_keys.contains(k) {
+            dst.links_to_keys.push(k.clone());
+        }
+    }
+    for k in &src.linked_from_keys {
+        if !dst.linked_from_keys.contains(k) {
+            dst.linked_from_keys.push(k.clone());
+        }
+    }
+    if dst.authors.is_empty() && !src.authors.is_empty() {
+        dst.authors = src.authors.clone();
+    }
+    if dst.year.is_none() && src.year.is_some() {
+        dst.year = src.year.clone();
+    }
+    if dst.doi.is_none() && src.doi.is_some() {
+        dst.doi = src.doi.clone();
+    }
+    if dst.arxiv.is_none() && src.arxiv.is_some() {
+        dst.arxiv = src.arxiv.clone();
+    }
+    if dst.url.is_none() && src.url.is_some() {
+        dst.url = src.url.clone();
+    }
+    if dst.venue.is_none() && src.venue.is_some() {
+        dst.venue = src.venue.clone();
+    }
+    dst.default_selected |= src.default_selected;
+    dst.is_published = is_published_document(dst);
+    dst.in_degree = dst.in_degree.max(src.in_degree);
+}
+
+fn deduplicate_bib_entries(entries: &mut Vec<BibEntry>) {
+    let mut dropped = vec![false; entries.len()];
+
+    // 1. Deduplicate entries sharing the exact same canonical DOI, arXiv ID, or exact URL
+    let mut doi_owner: HashMap<String, usize> = HashMap::new();
+    let mut arxiv_owner: HashMap<String, usize> = HashMap::new();
+    let mut url_owner: HashMap<String, usize> = HashMap::new();
+    let mut note_stem_owner: HashMap<String, usize> = HashMap::new();
+
+    for i in 0..entries.len() {
+        if entries[i].kind == NodeKind::Note {
+            let stem = entries[i]
+                .rel_path
+                .as_deref()
+                .and_then(|p| p.rsplit('/').next())
+                .unwrap_or(&entries[i].title);
+            let sk = normalize_stem_key(stem);
+            if sk.len() >= 4 {
+                note_stem_owner.entry(sk).or_insert(i);
+            }
+        }
+    }
+
+    for i in 0..entries.len() {
+        if dropped[i] {
+            continue;
+        }
+        // Check if this is an UnresolvedNote `.pdf` embed whose parent Note already exists
+        if entries[i].kind == NodeKind::UnresolvedNote
+            && entries[i].title.to_ascii_lowercase().ends_with(".pdf")
+        {
+            let sk = normalize_stem_key(&entries[i].title);
+            if let Some(&owner) = note_stem_owner.get(&sk) {
+                if owner != i && !dropped[owner] {
+                    let src = entries[i].clone();
+                    merge_bib_entry(&mut entries[owner], &src);
+                    dropped[i] = true;
+                    continue;
+                }
+            }
+        }
+
+        if let Some(doi) = entries[i].doi.clone() {
+            if let Some(&prev) = doi_owner.get(&doi) {
+                if prev != i && !dropped[prev] {
+                    if entry_richness(&entries[i]) > entry_richness(&entries[prev]) {
+                        let old = entries[prev].clone();
+                        merge_bib_entry(&mut entries[i], &old);
+                        dropped[prev] = true;
+                        doi_owner.insert(doi, i);
+                    } else {
+                        let cur = entries[i].clone();
+                        merge_bib_entry(&mut entries[prev], &cur);
+                        dropped[i] = true;
+                        continue;
+                    }
+                }
+            } else {
+                doi_owner.insert(doi, i);
+            }
+        }
+
+        if let Some(ax) = entries[i].arxiv.clone() {
+            if let Some(&prev) = arxiv_owner.get(&ax) {
+                if prev != i && !dropped[prev] {
+                    if entry_richness(&entries[i]) > entry_richness(&entries[prev]) {
+                        let old = entries[prev].clone();
+                        merge_bib_entry(&mut entries[i], &old);
+                        dropped[prev] = true;
+                        arxiv_owner.insert(ax, i);
+                    } else {
+                        let cur = entries[i].clone();
+                        merge_bib_entry(&mut entries[prev], &cur);
+                        dropped[i] = true;
+                        continue;
+                    }
+                }
+            } else {
+                arxiv_owner.insert(ax, i);
+            }
+        }
+
+        if let Some(u) = entries[i].url.clone().map(|s| s.trim_end_matches('/').to_ascii_lowercase()) {
+            if let Some(&prev) = url_owner.get(&u) {
+                if prev != i && !dropped[prev] {
+                    if entry_richness(&entries[i]) > entry_richness(&entries[prev]) {
+                        let old = entries[prev].clone();
+                        merge_bib_entry(&mut entries[i], &old);
+                        dropped[prev] = true;
+                        url_owner.insert(u, i);
+                    } else {
+                        let cur = entries[i].clone();
+                        merge_bib_entry(&mut entries[prev], &cur);
+                        dropped[i] = true;
+                        continue;
+                    }
+                }
+            } else {
+                url_owner.insert(u, i);
+            }
+        }
+    }
+
+    let mut idx = 0usize;
+    entries.retain(|_| {
+        let keep = !dropped[idx];
+        idx += 1;
+        keep
+    });
+}
+
+/// Regenerates clean, collision-free BibTeX citekeys (e.g. `flanagan2009fasttrack`)
+/// after online or local metadata enrichment.
+pub fn regenerate_citekeys(entries: &mut [BibEntry]) {
+    let mut used: HashMap<String, usize> = HashMap::new();
+    for e in entries.iter_mut() {
+        let base = generate_citekey(&e.authors, e.year.as_deref(), &e.title, &e.node_key);
+        let count = used.entry(base.clone()).or_insert(0);
+        *count += 1;
+        e.citekey = if *count == 1 {
+            base
+        } else {
+            format!("{base}_{}", *count)
+        };
+    }
 }
 
 /// Renders a list of `BibEntry` items into a clean `.bib` document.
@@ -417,8 +707,32 @@ pub fn render_obsidian_markdown_string(
 #[cfg(not(target_arch = "wasm32"))]
 pub fn export_bibtex(path: &Path, graph: &KnowledgeGraph) -> Result<usize> {
     let entries = collect_bib_entries(graph);
-    let count = entries.iter().filter(|e| e.default_selected).count();
-    let bib = render_bibtex_entries(&entries, None);
+    export_bibtex_entries(path, &entries, false)
+}
+
+/// Writes BibTeX entries to `path`.
+/// When `include_local` is `false` (default), ONLY published documents (articles, conference papers,
+/// books, theses, preprints, DOI/arXiv/academic URLs) are written.
+/// When `include_local` is `true` (`--local-too`), local notes & web links are also included.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn export_bibtex_entries(
+    path: &Path,
+    entries: &[BibEntry],
+    include_local: bool,
+) -> Result<usize> {
+    let selected: HashSet<String> = entries
+        .iter()
+        .filter(|e| {
+            if include_local {
+                e.default_selected || e.is_source_note || e.kind == NodeKind::Note || e.kind == NodeKind::Url
+            } else {
+                e.default_selected && is_published_document(e)
+            }
+        })
+        .map(|e| e.node_key.clone())
+        .collect();
+    let count = selected.len();
+    let bib = render_bibtex_entries(entries, Some(&selected));
     fs::write(path, bib)
         .with_context(|| format!("Failed to write BibTeX to {}", path.display()))?;
     Ok(count)
@@ -678,6 +992,12 @@ Builds on doi:10.1145/359545.359563.
             entries.iter().any(|e| e.url.as_deref() == Some("https://raft.github.io")),
             "expected external URL in BibTeX entries: {entries:?}"
         );
+        // Non-published generic web URL (raft.github.io) should be marked is_published=false
+        let web_entry = entries
+            .iter()
+            .find(|e| e.url.as_deref() == Some("https://raft.github.io"))
+            .unwrap();
+        assert!(!web_entry.is_published, "generic website should not be treated as a published paper");
 
         // Verify referenced_by tracking
         let doi_entry = entries
@@ -761,5 +1081,16 @@ Builds on doi:10.1145/359545.359563.
         let r_entries = collect_bib_entries(&r_graph);
         assert!(r_entries.iter().any(|e| e.kind == NodeKind::Note && e.default_selected));
         assert!(r_entries.iter().any(|e| e.kind == NodeKind::Citation && !e.default_selected));
+
+        // Verify .pdf embed duplicate is merged cleanly into its #source note (no duplicate arXiv entry)
+        let arxiv_hits: Vec<_> = obs_entries
+            .iter()
+            .filter(|e| e.arxiv.as_deref() == Some("2201.05677"))
+            .collect();
+        assert_eq!(
+            arxiv_hits.len(),
+            1,
+            "expected single deduplicated BibTeX entry for #source + embedded .pdf, got {arxiv_hits:?}"
+        );
     }
 }

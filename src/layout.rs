@@ -1,7 +1,6 @@
 use crate::clustering::node_radius;
 use crate::graph::KnowledgeGraph;
 use std::collections::HashMap;
-use std::f32::consts::TAU;
 
 #[derive(Debug, Clone, Copy)]
 pub struct LayoutParams {
@@ -459,33 +458,121 @@ impl ForceLayout {
                     let target_dist = ca.radius + cb.radius + bubble_gap;
                     if dist < target_dist {
                         let overlap = ((target_dist - dist) * 0.026 * eff_cs).min(10.0);
-                        let fx = (dx / dist) * overlap;
-                        let fy = (dy / dist) * overlap;
+                        // Mass-weighted separation: larger clusters hold their central ground
+                        // while smaller clusters (and orphans) smoothly yield outward.
+                        let sz_a = graph.clusters[ca.cluster_idx].member_ids.len().max(1) as f32;
+                        let sz_b = graph.clusters[cb.cluster_idx].member_ids.len().max(1) as f32;
+                        let wa = (1.0 / sz_a.sqrt()) * if ca.is_orphan { 1.6 } else { 1.0 };
+                        let wb = (1.0 / sz_b.sqrt()) * if cb.is_orphan { 1.6 } else { 1.0 };
+                        let w_sum = (wa + wb).max(1e-4);
+                        let share_a = 2.0 * (wa / w_sum);
+                        let share_b = 2.0 * (wb / w_sum);
+
+                        let ux = dx / dist;
+                        let uy = dy / dist;
+                        let fx_a = ux * overlap * share_a;
+                        let fy_a = uy * overlap * share_a;
+                        let fx_b = ux * overlap * share_b;
+                        let fy_b = uy * overlap * share_b;
 
                         for &nid in &graph.clusters[ca.cluster_idx].member_ids {
-                            forces[nid][0] += fx;
-                            forces[nid][1] += fy;
+                            forces[nid][0] += fx_a;
+                            forces[nid][1] += fy_a;
                         }
                         for &nid in &graph.clusters[cb.cluster_idx].member_ids {
-                            forces[nid][0] -= fx;
-                            forces[nid][1] -= fy;
+                            forces[nid][0] -= fx_b;
+                            forces[nid][1] -= fy_b;
                         }
                     }
                 }
             }
         }
 
-        // 4. Centering gravity (keeps connected clusters and the grouped Orphans zone cleanly framed)
-        for i in 0..n {
-            let px = self.positions[i][0];
-            let py = self.positions[i][1];
-            let g = if graph.nodes[i].degree == 0 {
-                (params.center_gravity * 0.55) / spread.sqrt().max(0.5)
-            } else {
-                params.center_gravity / spread.sqrt().max(0.5)
-            };
-            forces[i][0] -= (px * g).clamp(-10.0, 10.0);
-            forces[i][1] -= (py * g).clamp(-10.0, 10.0);
+        // 4. Size-ordered radial gravity: anchors the largest cluster(s) at the center
+        //    and places smaller clusters (and orphans) on progressively outer shells.
+        let base_g = params.center_gravity / spread.sqrt().max(0.5);
+        let non_orphan_clusters = graph
+            .clusters
+            .iter()
+            .filter(|c| !c.is_orphan_cluster && !c.member_ids.is_empty())
+            .count();
+        let max_cluster_sz = graph
+            .clusters
+            .iter()
+            .filter(|c| !c.is_orphan_cluster)
+            .map(|c| c.member_ids.len())
+            .max()
+            .unwrap_or(1)
+            .max(1) as f32;
+
+        if graph.clusters.is_empty() {
+            for i in 0..n {
+                let px = self.positions[i][0];
+                let py = self.positions[i][1];
+                forces[i][0] -= (px * base_g).clamp(-10.0, 10.0);
+                forces[i][1] -= (py * base_g).clamp(-10.0, 10.0);
+            }
+        } else {
+            let core_radius_est = (120.0 + max_cluster_sz.sqrt() * 68.0) * spread;
+            let outer_shell_radius = core_radius_est + (180.0 + (n as f32).sqrt() * 34.0) * spread;
+
+            for cluster in &graph.clusters {
+                if cluster.member_ids.is_empty() {
+                    continue;
+                }
+                let mut cx = 0.0f32;
+                let mut cy = 0.0f32;
+                for &nid in &cluster.member_ids {
+                    cx += self.positions[nid][0];
+                    cy += self.positions[nid][1];
+                }
+                let inv_m = 1.0 / cluster.member_ids.len() as f32;
+                cx *= inv_m;
+                cy *= inv_m;
+
+                let target_r = if cluster.is_orphan_cluster {
+                    if non_orphan_clusters == 0 {
+                        0.0
+                    } else {
+                        outer_shell_radius * 1.12
+                    }
+                } else if non_orphan_clusters <= 1 {
+                    0.0
+                } else {
+                    let sz = cluster.member_ids.len() as f32;
+                    let rel_size = (sz.sqrt() / max_cluster_sz.sqrt()).clamp(0.0, 1.0);
+                    (1.0 - rel_size) * outer_shell_radius
+                };
+
+                let (rfx, rfy) = if target_r <= 1.0 {
+                    // Largest cluster(s): pull strongly toward the center (0, 0)
+                    let g = base_g * 1.85;
+                    ((-cx * g).clamp(-10.0, 10.0), (-cy * g).clamp(-10.0, 10.0))
+                } else {
+                    let dist = (cx * cx + cy * cy).sqrt();
+                    let (ux, uy) = if dist > 1.0 {
+                        (cx / dist, cy / dist)
+                    } else {
+                        let a = (cluster.id as f32 + 1.0) * 2.3999632;
+                        (a.cos(), a.sin())
+                    };
+                    let err = target_r - dist;
+                    let g = base_g * 1.35;
+                    let mag = (err * g).clamp(-10.0, 10.0);
+                    (ux * mag, uy * mag)
+                };
+
+                for &nid in &cluster.member_ids {
+                    forces[nid][0] += rfx;
+                    forces[nid][1] += rfy;
+                    // Gentle per-node centering inside the central cluster prevents stragglers
+                    if target_r <= 1.0 {
+                        let g_local = base_g * 0.25;
+                        forces[nid][0] -= (self.positions[nid][0] * g_local).clamp(-4.0, 4.0);
+                        forces[nid][1] -= (self.positions[nid][1] * g_local).clamp(-4.0, 4.0);
+                    }
+                }
+            }
         }
 
         // 5. Integrate velocities & positions with mass, force clamp, and micro-jitter deadband
@@ -550,64 +637,74 @@ impl ForceLayout {
     }
 }
 
-/// Deterministic cluster-aware seeding: places connected clusters on a spacious ring
-/// with golden-angle spiral layout inside each cluster, and groups all orphans together
-/// in one dedicated zone to the side.
+/// Deterministic size-ordered concentric seeding: places the largest cluster at the
+/// center `(0, 0)`, arranges progressively smaller clusters outward along a golden-angle
+/// spiral, and puts the Orphans cluster on the outermost edge.
 fn seed_positions(graph: &KnowledgeGraph, positions: &mut [[f32; 2]], params: &LayoutParams) {
     let spread = params.spread.clamp(0.2, 5.0);
-    let multi_clusters: Vec<usize> = graph
+    let n = graph.nodes.len();
+    let mut ranked_clusters: Vec<usize> = graph
         .clusters
         .iter()
         .enumerate()
-        .filter(|(_, c)| !c.is_orphan_cluster && c.member_ids.len() >= 2)
+        .filter(|(_, c)| !c.is_orphan_cluster && !c.member_ids.is_empty())
         .map(|(i, _)| i)
         .collect();
 
-    let mc = multi_clusters.len();
-    let max_cluster_sz = multi_clusters
-        .iter()
+    // Largest clusters first so they claim the center; smallest clusters go to the outer edges
+    ranked_clusters.sort_by(|&a, &b| {
+        graph.clusters[b]
+            .member_ids
+            .len()
+            .cmp(&graph.clusters[a].member_ids.len())
+            .then_with(|| a.cmp(&b))
+    });
+
+    let max_cluster_sz = ranked_clusters
+        .first()
         .map(|&cid| graph.clusters[cid].member_ids.len())
-        .max()
-        .unwrap_or(1) as f32;
-    let cluster_ring_r = if mc <= 1 {
-        0.0
-    } else {
-        (210.0 + (mc as f32) * 72.0 + max_cluster_sz.sqrt() * 52.0) * spread
-    };
+        .unwrap_or(1)
+        .max(1) as f32;
+    let core_radius_est = (120.0 + max_cluster_sz.sqrt() * 68.0) * spread;
+    let outer_shell_radius = core_radius_est + (180.0 + (n as f32).sqrt() * 34.0) * spread;
 
-    let mut max_connected_x = 0.0f32;
+    let mut max_connected_r = 0.0f32;
 
-    for (ring_idx, &cid) in multi_clusters.iter().enumerate() {
+    for (rank, &cid) in ranked_clusters.iter().enumerate() {
         let cluster = &graph.clusters[cid];
-        let angle = if mc <= 1 {
-            0.0
+        let sz = cluster.member_ids.len().max(1) as f32;
+        let (cx, cy) = if rank == 0 {
+            (0.0f32, 0.0f32)
         } else {
-            (ring_idx as f32 / mc as f32) * TAU - std::f32::consts::FRAC_PI_2
+            let rel_size = (sz.sqrt() / max_cluster_sz.sqrt()).clamp(0.0, 1.0);
+            let ring_r = (core_radius_est * 0.85)
+                + (1.0 - rel_size) * (outer_shell_radius - core_radius_est * 0.65)
+                + ((rank as f32).sqrt() - 1.0) * 58.0 * spread;
+            let angle = (rank as f32) * 2.3999632 - std::f32::consts::FRAC_PI_2;
+            (angle.cos() * ring_r, angle.sin() * ring_r)
         };
-        let cx = angle.cos() * cluster_ring_r;
-        let cy = angle.sin() * cluster_ring_r;
 
         // Place highest-degree members near center of their cluster spiral
         let mut sorted_members = cluster.member_ids.clone();
         sorted_members.sort_by(|&a, &b| graph.nodes[b].degree.cmp(&graph.nodes[a].degree));
 
-        let size_boost = 1.0 + 0.16 * ((cluster.member_ids.len() as f32).sqrt() - 1.5).max(0.0);
+        let size_boost = 1.0 + 0.16 * (sz.sqrt() - 1.5).max(0.0);
         for (local_i, &nid) in sorted_members.iter().enumerate() {
             let r = (local_i as f32).sqrt() * 82.0 * size_boost * spread;
             let theta = (local_i as f32) * 2.3999632;
             let px = cx + theta.cos() * r;
             let py = cy + theta.sin() * r;
             positions[nid] = [px, py];
-            max_connected_x = max_connected_x.max(px);
+            max_connected_r = max_connected_r.max((px * px + py * py).sqrt());
         }
     }
 
-    // Place all orphans together in one tidy cluster to the right of the connected graph
+    // Place all orphans together in one tidy cluster on the outermost rim
     if let Some(orphan_cluster) = graph.clusters.iter().find(|c| c.is_orphan_cluster) {
-        let orphan_cx = if mc == 0 {
+        let orphan_cx = if ranked_clusters.is_empty() {
             0.0
         } else {
-            (max_connected_x + 240.0 * spread).max(cluster_ring_r + 220.0 * spread)
+            (max_connected_r + 220.0 * spread).max(outer_shell_radius * 1.12)
         };
         let orphan_cy = 0.0;
         for (idx, &nid) in orphan_cluster.member_ids.iter().enumerate() {
@@ -690,6 +787,104 @@ mod tests {
         assert!(
             avg_nn > 38.0,
             "Expected large cluster nodes to be well-spaced, got avg nearest-neighbor dist={avg_nn}"
+        );
+    }
+
+    #[test]
+    fn larger_clusters_stay_centered_and_smaller_clusters_move_outward() {
+        let mut notes = Vec::new();
+        // Large cluster: 30 nodes
+        for i in 0..30 {
+            let links = format!("#core [[Big{}]] [[Big{}]] [[Big0]]", (i + 1) % 30, (i + 5) % 30);
+            notes.push(parse_markdown_content(
+                &links,
+                PathBuf::from(format!("Big{i}.md")),
+                format!("Big{i}.md"),
+                format!("Big{i}"),
+            ));
+        }
+        // Medium cluster: 12 nodes
+        for i in 0..12 {
+            let links = format!("#mid [[Mid{}]] [[Mid0]]", (i + 1) % 12);
+            notes.push(parse_markdown_content(
+                &links,
+                PathBuf::from(format!("Mid{i}.md")),
+                format!("Mid{i}.md"),
+                format!("Mid{i}"),
+            ));
+        }
+        // Three small clusters: 4 nodes each
+        for g in 0..3 {
+            for i in 0..4 {
+                let links = format!("#small{g} [[Sm{g}_{}]] [[Sm{g}_0]]", (i + 1) % 4);
+                notes.push(parse_markdown_content(
+                    &links,
+                    PathBuf::from(format!("Sm{g}_{i}.md")),
+                    format!("Sm{g}_{i}.md"),
+                    format!("Sm{g}_{i}"),
+                ));
+            }
+        }
+        // 5 orphans
+        for i in 0..5 {
+            notes.push(parse_markdown_content(
+                "Standalone note",
+                PathBuf::from(format!("Orphan{i}.md")),
+                format!("Orphan{i}.md"),
+                format!("Orphan{i}"),
+            ));
+        }
+
+        let vault = RawVault::new(notes, PathBuf::from("."));
+        let graph = vault.build_graph(&FilterConfig::default());
+        let params = LayoutParams::default();
+        let mut layout = ForceLayout::new(&graph, &params);
+        layout.run_iterations(&graph, &params, 500);
+
+        let centroid_dist = |members: &[usize]| -> f32 {
+            let mut sx = 0.0f32;
+            let mut sy = 0.0f32;
+            for &id in members {
+                sx += layout.positions[id][0];
+                sy += layout.positions[id][1];
+            }
+            let cx = sx / members.len().max(1) as f32;
+            let cy = sy / members.len().max(1) as f32;
+            (cx * cx + cy * cy).sqrt()
+        };
+
+        let largest = graph
+            .clusters
+            .iter()
+            .filter(|c| !c.is_orphan_cluster)
+            .max_by_key(|c| c.member_ids.len())
+            .expect("largest cluster");
+        let small_clusters: Vec<_> = graph
+            .clusters
+            .iter()
+            .filter(|c| !c.is_orphan_cluster && c.member_ids.len() <= 5)
+            .collect();
+        let orphan_cluster = graph
+            .clusters
+            .iter()
+            .find(|c| c.is_orphan_cluster)
+            .expect("orphan cluster");
+
+        let largest_r = centroid_dist(&largest.member_ids);
+        let avg_small_r = small_clusters
+            .iter()
+            .map(|c| centroid_dist(&c.member_ids))
+            .sum::<f32>()
+            / small_clusters.len().max(1) as f32;
+        let orphan_r = centroid_dist(&orphan_cluster.member_ids);
+
+        assert!(
+            largest_r < avg_small_r * 0.5,
+            "Expected largest cluster near center (r={largest_r:.1}) vs small clusters outward (avg r={avg_small_r:.1})"
+        );
+        assert!(
+            largest_r < orphan_r * 0.5,
+            "Expected largest cluster near center (r={largest_r:.1}) vs orphans outward (r={orphan_r:.1})"
         );
     }
 }

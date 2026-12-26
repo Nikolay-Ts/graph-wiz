@@ -85,6 +85,14 @@ pub struct Cli {
     #[arg(long = "bib", value_name = "BIB_PATH", num_args = 0..=1, default_missing_value = "references.bib")]
     pub bib: Option<PathBuf>,
 
+    /// Skip online CrossRef / OpenAlex / arXiv metadata lookups when exporting BibTeX
+    #[arg(long = "offline")]
+    pub offline: bool,
+
+    /// Also include local Markdown notes and non-academic web links in BibTeX export (by default only published articles, conference papers, journals, books, and preprints are exported)
+    #[arg(long = "local-too")]
+    pub local_too: bool,
+
     /// Export lossless graph state snapshot (metadata, links, tags, settled positions — no raw note bodies) as JSON for web app import or default vault bundling
     #[arg(long = "export-state", value_name = "STATE_JSON_PATH")]
     pub export_state: Option<PathBuf>,

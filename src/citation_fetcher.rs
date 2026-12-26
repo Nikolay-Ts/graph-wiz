@@ -5,6 +5,7 @@
 //! `referenced_works` (sources, sources' sources, etc.), streaming progress updates back to
 //! the live GUI so it can display a centered spinning loader without blocking the UI thread.
 
+use obsidian_graph_viz::bib_export::{self, BibEntry};
 use obsidian_graph_viz::parser::{ParsedNote, RawLink, RawLinkKind};
 use obsidian_graph_viz::research::{
     find_first_arxiv_id, find_first_doi, normalize_doi, normalized_title_slug,
@@ -957,6 +958,594 @@ fn openalex_work_to_note(
         links,
         url,
     })
+}
+
+/// Enriches incomplete or heuristic PDF BibTeX entries (bare DOIs, arXiv IDs, `#source` wrapper
+/// notes, or local `.pdf` papers) concurrently via CrossRef, OpenAlex (DOI + verified title search),
+/// and the arXiv API. Gracefully skips any entry if offline or unreachable.
+pub fn enrich_bib_entries_online(entries: &mut [BibEntry]) -> usize {
+    let targets: Vec<(usize, Option<String>, Option<String>, Option<String>, bool)> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            if !e.default_selected {
+                return false;
+            }
+            let is_pdf = e
+                .rel_path
+                .as_deref()
+                .map(|p| p.to_ascii_lowercase().ends_with(".pdf"))
+                .unwrap_or(false);
+            let has_id = e.doi.is_some() || e.arxiv.is_some();
+            if !has_id && !is_pdf {
+                return false;
+            }
+            let bare_title = e.title.starts_with("DOI:")
+                || e.title.starts_with("arXiv:")
+                || e.title.to_ascii_lowercase().ends_with(".pdf")
+                || e.title.contains('_')
+                || e.title
+                    .chars()
+                    .filter(|c| c.is_ascii_alphabetic())
+                    .count()
+                    < 4;
+            // Always enrich PDFs (since local PDF text heuristics often pick up affiliations/wrong years)
+            // as well as any DOI/arXiv entry missing authors, year, venue, or clean title.
+            is_pdf || e.authors.is_empty() || e.year.is_none() || e.venue.is_none() || bare_title
+        })
+        .map(|(i, e)| {
+            let is_pdf = e
+                .rel_path
+                .as_deref()
+                .map(|p| p.to_ascii_lowercase().ends_with(".pdf"))
+                .unwrap_or(false);
+            let search_title = if is_pdf {
+                Some(e.title.clone())
+            } else {
+                None
+            };
+            (i, e.doi.clone(), e.arxiv.clone(), search_title, is_pdf)
+        })
+        .collect();
+
+    if targets.is_empty() {
+        return 0;
+    }
+
+    let (work_tx, work_rx) =
+        mpsc::channel::<(usize, Option<String>, Option<String>, Option<String>, bool)>();
+    for item in targets {
+        let _ = work_tx.send(item);
+    }
+    drop(work_tx);
+
+    let shared_rx = Arc::new(Mutex::new(work_rx));
+    let (res_tx, res_rx) = mpsc::channel::<(usize, BibMetaUpdate)>();
+    let worker_count = 4usize;
+
+    let mut handles = Vec::with_capacity(worker_count);
+    for _ in 0..worker_count {
+        let rx = Arc::clone(&shared_rx);
+        let res_tx = res_tx.clone();
+        handles.push(thread::spawn(move || {
+            loop {
+                let next = rx.lock().ok().and_then(|g| g.recv().ok());
+                let Some((idx, doi, arxiv, search_title, is_pdf)) = next else {
+                    break;
+                };
+                if let Some(meta) = resolve_bib_metadata(
+                    doi.as_deref(),
+                    arxiv.as_deref(),
+                    search_title.as_deref(),
+                    is_pdf,
+                ) {
+                    let _ = res_tx.send((idx, meta));
+                }
+            }
+        }));
+    }
+    drop(res_tx);
+
+    let mut enriched = 0usize;
+    while let Ok((idx, meta)) = res_rx.recv() {
+        if let Some(e) = entries.get_mut(idx) {
+            if let Some(t) = meta.title {
+                if !t.trim().is_empty() {
+                    e.title = t;
+                }
+            }
+            if !meta.authors.is_empty() {
+                e.authors = meta.authors;
+            }
+            if let Some(y) = meta.year {
+                e.year = Some(y);
+            }
+            if let Some(v) = meta.venue {
+                e.venue = Some(v);
+            }
+            if let Some(et) = meta.entry_type {
+                e.entry_type = et;
+            }
+            if e.doi.is_none() && meta.doi.is_some() {
+                e.doi = meta.doi;
+            }
+            if e.url.is_none() {
+                if let Some(ref d) = e.doi {
+                    e.url = Some(format!("https://doi.org/{d}"));
+                } else if let Some(ref a) = e.arxiv {
+                    e.url = Some(format!("https://arxiv.org/abs/{a}"));
+                }
+            }
+            e.is_published = bib_export::is_published_document(e);
+            enriched += 1;
+        }
+    }
+
+    for h in handles {
+        let _ = h.join();
+    }
+
+    if enriched > 0 {
+        bib_export::regenerate_citekeys(entries);
+    }
+    enriched
+}
+
+struct BibMetaUpdate {
+    title: Option<String>,
+    authors: Vec<String>,
+    year: Option<String>,
+    venue: Option<String>,
+    entry_type: Option<String>,
+    doi: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CrossRefEnvelope {
+    message: Option<CrossRefMessage>,
+}
+
+#[derive(Deserialize)]
+struct CrossRefMessage {
+    #[serde(default)]
+    title: Vec<String>,
+    #[serde(default)]
+    author: Vec<CrossRefAuthor>,
+    #[serde(rename = "container-title", default)]
+    container_title: Vec<String>,
+    #[serde(rename = "type")]
+    work_type: Option<String>,
+    published: Option<CrossRefDate>,
+    #[serde(rename = "published-print")]
+    published_print: Option<CrossRefDate>,
+    #[serde(rename = "published-online")]
+    published_online: Option<CrossRefDate>,
+    issued: Option<CrossRefDate>,
+    created: Option<CrossRefDate>,
+}
+
+#[derive(Deserialize)]
+struct CrossRefAuthor {
+    given: Option<String>,
+    family: Option<String>,
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CrossRefDate {
+    #[serde(rename = "date-parts", default)]
+    date_parts: Vec<Vec<i32>>,
+}
+
+#[derive(Deserialize)]
+struct OpenAlexBibEnvelope {
+    #[serde(default)]
+    results: Vec<OpenAlexBibWork>,
+}
+
+#[derive(Deserialize)]
+struct OpenAlexBibWork {
+    doi: Option<String>,
+    title: Option<String>,
+    publication_year: Option<i32>,
+    #[serde(rename = "type")]
+    work_type: Option<String>,
+    #[serde(default)]
+    authorships: Vec<OpenAlexAuthorship>,
+    primary_location: Option<OpenAlexPrimaryLocation>,
+}
+
+#[derive(Deserialize)]
+struct OpenAlexPrimaryLocation {
+    source: Option<OpenAlexSource>,
+}
+
+#[derive(Deserialize)]
+struct OpenAlexSource {
+    display_name: Option<String>,
+}
+
+fn resolve_bib_metadata(
+    doi: Option<&str>,
+    arxiv: Option<&str>,
+    search_title: Option<&str>,
+    is_pdf: bool,
+) -> Option<BibMetaUpdate> {
+    // 1. DOI -> CrossRef first (richest venue/type/author metadata), then OpenAlex
+    if let Some(d) = doi {
+        if let Some(meta) = fetch_crossref_bib_meta(d) {
+            return Some(meta);
+        }
+        if let Some(meta) = fetch_openalex_bib_meta(&format!("https://doi.org/{d}")) {
+            return Some(meta);
+        }
+    }
+
+    // 2. arXiv ID -> OpenAlex arXiv DOI first, then arXiv Atom API fallback
+    if let Some(ax) = arxiv {
+        if let Some(meta) = fetch_openalex_bib_meta(&format!("https://doi.org/10.48550/arxiv.{ax}"))
+        {
+            return Some(meta);
+        }
+        if let Some(meta) = fetch_arxiv_atom_bib_meta(ax) {
+            return Some(meta);
+        }
+    }
+
+    // 3. Verified OpenAlex title search for local PDFs without DOI/arXiv (e.g. classic papers or scanned PDFs)
+    if is_pdf {
+        if let Some(title) = search_title {
+            if let Some(meta) = fetch_openalex_bib_meta_by_title(title) {
+                return Some(meta);
+            }
+        }
+    }
+
+    None
+}
+
+fn title_words(s: &str) -> HashSet<String> {
+    const STOP: &[&str] = &[
+        "a", "an", "the", "of", "for", "in", "on", "to", "and", "or", "with", "via", "from", "by",
+        "at", "as", "into", "using", "is", "are", "be",
+    ];
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 2 && !STOP.contains(w))
+        .map(|w| w.to_string())
+        .collect()
+}
+
+fn classify_openalex_entry_type(work_type: Option<&str>, venue: Option<&str>) -> String {
+    if let Some(v) = venue {
+        let low = v.to_ascii_lowercase();
+        if low == "arxiv" || low.starts_with("arxiv ") {
+            return "misc".to_string();
+        }
+        if low.contains("proceedings")
+            || low.contains("conference")
+            || low.contains("symposium")
+            || low.contains("workshop")
+            || low.contains("meeting")
+            || low.contains("colloquium")
+            || low.contains("congress")
+        {
+            return "inproceedings".to_string();
+        }
+    }
+    match work_type {
+        Some("proceedings-article") => "inproceedings".to_string(),
+        Some("book") | Some("monograph") => "book".to_string(),
+        Some("book-chapter") => "incollection".to_string(),
+        Some("dissertation") => "phdthesis".to_string(),
+        Some("article") if venue.is_some() => "article".to_string(),
+        _ => if venue.is_some() { "article" } else { "misc" }.to_string(),
+    }
+}
+
+fn fetch_openalex_bib_meta_by_title(raw_title: &str) -> Option<BibMetaUpdate> {
+    let cleaned = raw_title
+        .trim()
+        .trim_end_matches([':', '.', '-', '…'])
+        .trim();
+    let lower = cleaned.to_ascii_lowercase();
+    // Skip obvious lecture notes / slides / course handouts
+    if cleaned.len() < 6
+        || lower.starts_with("lecture notes")
+        || lower.starts_with("homework")
+        || lower.starts_with("assignment")
+        || lower.starts_with("syllabus")
+        || lower.starts_with("slides")
+    {
+        return None;
+    }
+
+    let query_words = title_words(cleaned);
+    if query_words.is_empty() {
+        return None;
+    }
+
+    let url = format!(
+        "https://api.openalex.org/works?search={}&per-page=5&select=doi,title,publication_year,type,authorships,primary_location",
+        percent_encode(cleaned)
+    );
+    let body = curl_get_json(&url).ok()?;
+    let env: OpenAlexBibEnvelope = serde_json::from_str(&body).ok()?;
+
+    // Verify title match strictly so we never attach an unrelated paper!
+    let best = env.results.into_iter().find(|w| {
+        let Some(ref cand_title) = w.title else {
+            return false;
+        };
+        let cand_low = cand_title.to_ascii_lowercase();
+        if cand_low == lower || (lower.len() >= 10 && cand_low.starts_with(&lower)) {
+            return true;
+        }
+        let cand_words = title_words(cand_title);
+        if cand_words.is_empty() {
+            return false;
+        }
+        let overlap = query_words.intersection(&cand_words).count();
+        let min_len = query_words.len().min(cand_words.len());
+        let max_len = query_words.len().max(cand_words.len());
+        // Require high overlap with query words AND reasonable similarity to candidate length
+        (query_words.len() == 1 && cand_low.starts_with(&lower))
+            || (overlap >= 2 && overlap * 10 >= min_len * 7 && overlap * 10 >= max_len * 4)
+    })?;
+
+    let title = best
+        .title
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty());
+    let authors: Vec<String> = best
+        .authorships
+        .into_iter()
+        .filter_map(|a| a.author?.display_name)
+        .take(12)
+        .collect();
+    let year = best
+        .publication_year
+        .filter(|&y| (1800..=2100).contains(&y))
+        .map(|y| y.to_string());
+    let venue = best
+        .primary_location
+        .and_then(|pl| pl.source)
+        .and_then(|s| s.display_name)
+        .filter(|v| {
+            !v.is_empty()
+                && !v.eq_ignore_ascii_case("arxiv (cornell university)")
+                && !v.eq_ignore_ascii_case("arxiv")
+        });
+    let doi = best.doi.as_deref().and_then(normalize_doi);
+    let entry_type = Some(classify_openalex_entry_type(
+        best.work_type.as_deref(),
+        venue.as_deref(),
+    ));
+
+    if title.is_none() && authors.is_empty() {
+        return None;
+    }
+
+    Some(BibMetaUpdate {
+        title,
+        authors,
+        year,
+        venue,
+        entry_type,
+        doi,
+    })
+}
+
+fn fetch_crossref_bib_meta(doi: &str) -> Option<BibMetaUpdate> {
+    let url = format!("https://api.crossref.org/works/{}", percent_encode(doi));
+    let body = curl_get_json(&url).ok()?;
+    let env: CrossRefEnvelope = serde_json::from_str(&body).ok()?;
+    let msg = env.message?;
+
+    let title = msg
+        .title
+        .first()
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty());
+
+    let authors: Vec<String> = msg
+        .author
+        .into_iter()
+        .filter_map(|a| {
+            let full = match (a.given, a.family) {
+                (Some(g), Some(f)) => format!("{} {}", g.trim(), f.trim()),
+                (None, Some(f)) => f.trim().to_string(),
+                (Some(g), None) => g.trim().to_string(),
+                (None, None) => a.name.unwrap_or_default().trim().to_string(),
+            };
+            if full.is_empty() { None } else { Some(full) }
+        })
+        .take(12)
+        .collect();
+
+    let extract_yr = |d: Option<&CrossRefDate>| -> Option<String> {
+        d?.date_parts
+            .first()?
+            .first()
+            .copied()
+            .filter(|&y| (1800..=2100).contains(&y))
+            .map(|y| y.to_string())
+    };
+    let year = extract_yr(msg.published.as_ref())
+        .or_else(|| extract_yr(msg.published_print.as_ref()))
+        .or_else(|| extract_yr(msg.published_online.as_ref()))
+        .or_else(|| extract_yr(msg.issued.as_ref()))
+        .or_else(|| extract_yr(msg.created.as_ref()));
+
+    let venue = msg
+        .container_title
+        .first()
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty());
+
+    let entry_type = msg.work_type.as_deref().map(|t| match t {
+        "proceedings-article" => "inproceedings".to_string(),
+        "book" | "monograph" => "book".to_string(),
+        "book-chapter" => "incollection".to_string(),
+        "journal-article" => "article".to_string(),
+        _ => {
+            if venue
+                .as_deref()
+                .map(|v| v.to_ascii_lowercase().contains("proceedings"))
+                .unwrap_or(false)
+            {
+                "inproceedings".to_string()
+            } else {
+                "article".to_string()
+            }
+        }
+    });
+
+    if title.is_none() && authors.is_empty() {
+        return None;
+    }
+
+    Some(BibMetaUpdate {
+        title,
+        authors,
+        year,
+        venue,
+        entry_type,
+        doi: Some(doi.to_string()),
+    })
+}
+
+fn fetch_openalex_bib_meta(doi_url: &str) -> Option<BibMetaUpdate> {
+    let url = format!(
+        "https://api.openalex.org/works?filter=doi:{}&per-page=1&select=doi,title,publication_year,type,authorships,primary_location",
+        percent_encode(doi_url)
+    );
+    let body = curl_get_json(&url).ok()?;
+    let env: OpenAlexBibEnvelope = serde_json::from_str(&body).ok()?;
+    let w = env.results.into_iter().next()?;
+
+    let title = w
+        .title
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty());
+    let authors: Vec<String> = w
+        .authorships
+        .into_iter()
+        .filter_map(|a| a.author?.display_name)
+        .take(12)
+        .collect();
+    let year = w
+        .publication_year
+        .filter(|&y| (1800..=2100).contains(&y))
+        .map(|y| y.to_string());
+    let venue = w
+        .primary_location
+        .and_then(|pl| pl.source)
+        .and_then(|s| s.display_name)
+        .filter(|v| {
+            !v.is_empty()
+                && !v.eq_ignore_ascii_case("arxiv (cornell university)")
+                && !v.eq_ignore_ascii_case("arxiv")
+        });
+    let doi = w.doi.as_deref().and_then(normalize_doi);
+    let entry_type = Some(classify_openalex_entry_type(
+        w.work_type.as_deref(),
+        venue.as_deref(),
+    ));
+
+    if title.is_none() && authors.is_empty() {
+        return None;
+    }
+
+    Some(BibMetaUpdate {
+        title,
+        authors,
+        year,
+        venue,
+        entry_type,
+        doi,
+    })
+}
+
+fn fetch_arxiv_atom_bib_meta(arxiv_id: &str) -> Option<BibMetaUpdate> {
+    let url = format!(
+        "https://export.arxiv.org/api/query?id_list={}",
+        percent_encode(arxiv_id)
+    );
+    let output = Command::new("curl")
+        .args([
+            "-sS",
+            "-L",
+            "--fail",
+            "--max-time",
+            "12",
+            "-A",
+            "obsidian-graph-viz/0.1 (research-citation-graph)",
+            &url,
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let xml = String::from_utf8_lossy(&output.stdout);
+    let entry_start = xml.find("<entry>")?;
+    let entry_xml = &xml[entry_start..];
+    let entry_end = entry_xml.find("</entry>").unwrap_or(entry_xml.len());
+    let block = &entry_xml[..entry_end];
+
+    let title = extract_xml_tag(block, "title")
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("Error"));
+
+    let mut authors = Vec::new();
+    let mut rest = block;
+    while let Some(a_start) = rest.find("<author>") {
+        let after = &rest[a_start + 8..];
+        let a_end = after.find("</author>").unwrap_or(after.len());
+        if let Some(name) = extract_xml_tag(&after[..a_end], "name") {
+            let clean = name.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !clean.is_empty() {
+                authors.push(clean);
+            }
+        }
+        rest = &after[a_end..];
+    }
+
+    let year = extract_xml_tag(block, "published")
+        .and_then(|p| p.get(0..4).map(|s| s.to_string()))
+        .filter(|y| y.chars().all(|c| c.is_ascii_digit()));
+
+    if title.is_none() && authors.is_empty() {
+        return None;
+    }
+
+    Some(BibMetaUpdate {
+        title,
+        authors,
+        year,
+        venue: None,
+        entry_type: Some("misc".to_string()),
+        doi: None,
+    })
+}
+
+fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)?;
+    let after_open = &xml[start + open.len()..];
+    let gt = after_open.find('>')?;
+    let content = &after_open[gt + 1..];
+    let end = content.find(&close)?;
+    Some(
+        content[..end]
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'"),
+    )
 }
 
 fn curl_get_json(url: &str) -> Result<String, String> {

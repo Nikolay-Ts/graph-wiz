@@ -489,7 +489,10 @@ fn parse_research_pdf_text_with_meta(
         self_ids.insert(key);
         paper_url = Some(url);
     }
-    if let Some(arxiv_id) = find_first_arxiv_id(stem).or_else(|| find_first_arxiv_id(&first_chunk)) {
+    if let Some(arxiv_id) = find_first_arxiv_id(stem)
+        .or_else(|| find_bare_arxiv_id(stem))
+        .or_else(|| find_first_arxiv_id(&first_chunk))
+    {
         let key = format!("arxiv:{arxiv_id}");
         let url = format!("https://arxiv.org/abs/{arxiv_id}");
         aliases.push(key.clone());
@@ -2872,11 +2875,11 @@ fn normalize_venue_tag(raw: &str) -> Option<String> {
         ("arxiv", "arxiv"),
     ];
     for &(pat, slug) in VENUES {
-        if lower.contains(pat) {
+        if contains_word_or_phrase(&lower, pat) {
             return Some(slug.to_string());
         }
     }
-    normalize_research_tag(raw)
+    None
 }
 
 fn normalize_research_tag(raw: &str) -> Option<String> {
@@ -3025,7 +3028,21 @@ pub fn normalize_doi(raw: &str) -> Option<String> {
         .trim()
         .trim_end_matches(['.', ',', ';', ')', ']', '>', '\'', '"']);
     if stripped.starts_with("10.") && stripped.contains('/') && stripped.len() >= 8 {
-        Some(stripped.to_ascii_lowercase())
+        let low = stripped.to_ascii_lowercase();
+        // Reject LaTeX template placeholder DOIs like "10.1145/nnnnnnn.nnnnnnn" or "10.xxxx/xxxx"
+        if let Some((_, suffix)) = low.split_once('/') {
+            let alpha_chars: Vec<char> = suffix.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+            let is_placeholder = alpha_chars.len() >= 4
+                && (alpha_chars.iter().all(|&c| c == 'n')
+                    || alpha_chars.iter().all(|&c| c == 'x')
+                    || alpha_chars.iter().all(|&c| c == '0')
+                    || suffix.contains("nnnnn")
+                    || suffix.contains("xxxxx"));
+            if is_placeholder {
+                return None;
+            }
+        }
+        Some(low)
     } else {
         None
     }
@@ -3075,7 +3092,9 @@ fn parse_source_wrapper_citation(
         if let Some(m) = after_year_boundary_regex().find(line) {
             let before = line[..m.start()].trim().trim_end_matches([',', '.']);
             let year = extract_first_year(m.as_str());
-            let title = extract_title_from_ref_entry(line);
+            let title = extract_title_from_ref_entry(line)
+                .map(|t| t.trim_matches(['*', '_', '`', ' ']).to_string())
+                .filter(|t| !t.is_empty());
             let mut authors = Vec::new();
             if !before.is_empty() && before.len() <= 220 {
                 // Split APA "Last, I., Last2, I2., & Last3, I3." cleanly
@@ -3114,7 +3133,22 @@ fn strip_arxiv_version(id: &str) -> String {
 }
 
 fn extract_first_year(text: &str) -> Option<String> {
-    year_regex().find(text).map(|m| m.as_str().to_string())
+    for m in year_regex().find_iter(text) {
+        // Never misinterpret the YYMM prefix of an arXiv ID like `1908.01738` as year 1908!
+        let rest = &text[m.end()..];
+        if rest.starts_with('.')
+            && rest[1..]
+                .chars()
+                .take(4)
+                .filter(|c| c.is_ascii_digit())
+                .count()
+                == 4
+        {
+            continue;
+        }
+        return Some(m.as_str().to_string());
+    }
+    None
 }
 
 fn split_frontmatter(content: &str) -> (Option<&str>, &str) {
@@ -3794,6 +3828,22 @@ References\n\n\
             targets.len(),
             6,
             "expected all 6 references (3 pre-heading + 3 post-heading starting at [8]), got {targets:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_placeholder_dois_and_arxiv_prefix_years() {
+        assert_eq!(normalize_doi("10.1145/nnnnnnn.nnnnnnn"), None);
+        assert_eq!(normalize_doi("10.xxxx/xxxx.xxxx"), None);
+        assert_eq!(
+            normalize_doi("10.1145/3548606.3559361"),
+            Some("10.1145/3548606.3559361".to_string())
+        );
+        assert_eq!(extract_first_year("scalable-1908.01738.pdf"), None);
+        assert_eq!(extract_first_year("paper 2201.05677v3"), None);
+        assert_eq!(
+            extract_first_year("Bullshark (2022) arXiv:2201.05677"),
+            Some("2022".to_string())
         );
     }
 }
