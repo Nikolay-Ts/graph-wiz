@@ -122,6 +122,17 @@ impl TerminalProgress {
     }
 }
 
+impl Drop for TerminalProgress {
+    fn drop(&mut self) {
+        if self.is_tty && self.active_line {
+            let mut err = io::stderr();
+            let _ = write!(err, "\r\x1b[2K");
+            let _ = err.flush();
+            self.active_line = false;
+        }
+    }
+}
+
 fn fit_to_width(text: &str, width: usize) -> String {
     let chars: Vec<char> = text.chars().collect();
     if chars.len() <= width {

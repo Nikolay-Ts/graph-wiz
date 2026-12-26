@@ -6,14 +6,34 @@ use std::path::PathBuf;
 #[command(
     name = "graph-viz",
     version,
-    about = "Scan Obsidian Markdown files, cluster connected notes into knowledge bubbles, export SVG/JSON graphs, or explore them in a live window."
+    about = "Scan Obsidian Markdown vaults and research papers (.pdf, .md, .bib, DOIs, URLs), cluster them into size-ordered knowledge bubbles, export SVG/BibTeX/JSON/CSV/state snapshots, or explore them in a live window.",
+    after_long_help = "\
+Examples:
+  # Render an SVG graph with cluster background bubbles from an Obsidian vault
+  graph-viz /path/to/vault -b -o graph.svg
+
+  # Launch the live interactive desktop explorer
+  graph-viz /path/to/vault -b --live
+
+  # Build a research citation graph from PDFs, notes, DOIs, or arXiv URLs
+  graph-viz -r /path/to/papers 10.1145/3465084.3467905 -b --live
+
+  # Export published BibTeX citations from Obsidian notes or a folder of PDFs
+  graph-viz --bib refs.bib /path/to/vault
+  graph-viz --bib refs.bib /path/to/pdfs
+
+  # Include local notes / unpublished PDFs, or skip online metadata lookups
+  graph-viz --bib refs.bib --local-too --offline /path/to/vault
+
+  # Export a lossless JSON state snapshot for the web app
+  graph-viz --export-state web/default-vault.json /path/to/vault"
 )]
 pub struct Cli {
-    /// Markdown files, directories, and (in --research mode) PDFs, BibTeX files, paper URLs, or DOIs
+    /// Files, directories (.md vaults or folders of .pdf/.bib papers), paper URLs, or DOIs
     #[arg(value_name = "PATH_OR_REF")]
     pub inputs: Vec<PathBuf>,
 
-    /// Additional directory to recursively scan for Markdown files (can be repeated)
+    /// Additional directory to recursively scan for notes or papers (can be repeated)
     #[arg(short = 'd', long = "dir", value_name = "DIR")]
     pub dirs: Vec<PathBuf>,
 

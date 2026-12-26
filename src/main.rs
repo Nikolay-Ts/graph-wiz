@@ -138,7 +138,25 @@ where
 }
 
 fn main() -> Result<()> {
-    let args = Cli::parse();
+    let mut args = Cli::parse();
+
+    // Disambiguate `--bib <INPUT_DIR_OR_FILE>` where clap greedily consumed an input path
+    // (e.g. `graph-viz --bib /path/to/pdfs/` or `graph-viz --bib notes.md`) as the optional
+    // BIB_PATH value instead of defaulting to `references.bib`.
+    if let Some(ref bib_val) = args.bib {
+        let is_non_bib_existing_file = bib_val.is_file()
+            && !bib_val
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("bib"))
+                .unwrap_or(false);
+        let looks_like_remote = research::is_remote_paper_ref(&bib_val.to_string_lossy());
+        if bib_val.is_dir() || is_non_bib_existing_file || looks_like_remote {
+            let stolen_input = args.bib.replace(PathBuf::from("references.bib")).unwrap();
+            args.inputs.insert(0, stolen_input);
+        }
+    }
+
     let mut progress = TerminalProgress::new();
     progress.update("scan", "Scanning input files", 0.02);
 
