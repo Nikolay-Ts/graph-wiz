@@ -16,3 +16,4 @@ web/graph_viz_web.wasm
 # OS / editor noise
 .DS_Store
 Thumbs.db
+*.bib
